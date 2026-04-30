@@ -2,4 +2,5 @@
 doc.md
 description.md
 __pycache__
-dataset
+dataset/
+weights/
