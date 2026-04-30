@@ -4,3 +4,6 @@ description.md
 __pycache__
 dataset/
 weights/
+output/
+*.pth
+*.pt

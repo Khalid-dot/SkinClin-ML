@@ -304,11 +304,7 @@ def main(args):
                        for p in model.parameters() if p.requires_grad)
     print('number of params:', n_parameters)
 
-    # better not to scale up lr for AdamW optimizer
-    # linear_scaled_lr = args.lr + 5e-4 * args.batch_size * utils.get_world_size() / 1024.0
-    linear_scaled_lr = args.lr * args.batch_size * utils.get_world_size() / 1024.0
-    args.lr = linear_scaled_lr
-
+    pass
     optimizer = create_optimizer(args, model_without_ddp)
     loss_scaler = NativeScaler()
 
@@ -316,15 +312,9 @@ def main(args):
 
     criterion = LabelSmoothingCrossEntropy()
 
-    # if args.mixup > 0.:
-    #     # smoothing is handled with mixup label transform
-    #     criterion = SoftTargetCrossEntropy()
-    # elif args.smoothing:
-    #     criterion = LabelSmoothingCrossEntropy(smoothing=args.smoothing)
-    # else:
-    #     criterion = torch.nn.CrossEntropyLoss()
     print("Using Focal Loss from losses.py for DermNet Imbalance!")
     criterion = FocalLoss(gamma=2.0)
+
     teacher_model = None
     if args.distillation_type != 'none':
         assert args.teacher_path, 'need to specify teacher-path when using distillation'
@@ -344,13 +334,11 @@ def main(args):
         teacher_model.to(device)
         teacher_model.eval()
 
-    # wrap the criterion in our custom DistillationLoss, which
-    # just dispatches to the original criterion if args.distillation_type is
-    # 'none'
-    criterion = DistillationLoss(
-        criterion, teacher_model, args.distillation_type, args.distillation_alpha, args.distillation_tau
-    )
-
+        criterion = DistillationLoss(
+            criterion, teacher_model, args.distillation_type,
+            args.distillation_alpha, args.distillation_tau
+        )
+    
     output_dir = Path(args.output_dir)
     if args.resume:
         if args.resume.startswith('https'):
