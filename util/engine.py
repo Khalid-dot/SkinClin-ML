@@ -1,8 +1,3 @@
-# Copyright (c) 2015-present, Facebook, Inc.
-# All rights reserved.
-"""
-Train and eval functions used in main.py
-"""
 import math
 import sys
 from typing import Iterable, Optional

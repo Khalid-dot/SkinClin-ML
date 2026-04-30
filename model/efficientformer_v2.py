@@ -11,9 +11,9 @@ from typing import Dict
 import itertools
 
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
-from timm.models.layers import DropPath, trunc_normal_
+from timm.layers import DropPath, trunc_normal_
 from timm.models.registry import register_model
-from timm.models.layers.helpers import to_2tuple
+from timm.layers.helpers import to_2tuple
 
 EfficientFormer_width = {
     'L': [40, 80, 192, 384],  # 26m 83.3% 6attn
@@ -685,7 +685,7 @@ def efficientformerv2_s1(pretrained=False, **kwargs):
 
 
 @register_model
-def efficientformerv2_s2(pretrained=False, **kwargs):
+def custom_eformerv2_s2(pretrained=False, **kwargs):
     model = EfficientFormerV2(
         layers=EfficientFormer_depth['S2'],
         embed_dims=EfficientFormer_width['S2'],
