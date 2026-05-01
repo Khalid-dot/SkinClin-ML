@@ -62,6 +62,12 @@ def build_dataset(is_train, args):
         root = os.path.join(args.data_path, 'train' if is_train else 'test')
         dataset = datasets.ImageFolder(root, transform=transform)
         nb_classes = 23
+# Inside util/dataset.py
+
+    elif args.data_set == 'HAM10000':
+        root = os.path.join(args.data_path, 'train' if is_train else 'test')
+        dataset = datasets.ImageFolder(root, transform=transform)
+        nb_classes = 7 # We will map this to 30 in the main script logic
 
     return dataset, nb_classes
 

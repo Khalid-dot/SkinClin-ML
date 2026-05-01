@@ -7,3 +7,6 @@ weights/
 output/
 *.pth
 *.pt
+output_v2L/
+output_phase2/
+output_dinov2

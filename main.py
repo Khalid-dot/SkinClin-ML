@@ -22,7 +22,7 @@ from util.engine import train_one_epoch, evaluate
 from util.losses import DistillationLoss, FocalLoss
 from util.samplers import RASampler
  
- 
+import model.dinov2
 import model
 import model.efficientformer_v2   
 import util
@@ -149,7 +149,7 @@ def get_args_parser():
     # Dataset parameters
     parser.add_argument('--data-path', default='./imagenet', type=str,
                         help='dataset path')
-    parser.add_argument('--data-set', default='IMNET', choices=['PAD','DERMNET'],
+    parser.add_argument('--data-set', default='IMNET', choices=['PAD','DERMNET', 'HAM10000'],
                         type=str, help='Image Net dataset path')
     parser.add_argument('--inat-category', default='name',
                         choices=['kingdom', 'phylum', 'class', 'order',
@@ -187,6 +187,46 @@ def get_args_parser():
     return parser
 
 import util.utils as utils
+
+import heapq
+import os
+
+class TopKCheckpointManager:
+    """Keeps at most `k` checkpoint files on disk, always the best by acc1."""
+
+    def __init__(self, output_dir: Path, k: int = 10):
+        self.output_dir = output_dir
+        self.k = k
+        # min-heap of (-acc1, epoch, filepath)
+        self._heap: list = []
+
+    def update(self, acc1: float, epoch: int, state: dict) -> None:
+        """Save checkpoint if it belongs to the top-k; evict the worst if needed."""
+        ckpt_path = self.output_dir / f"checkpoint_epoch{epoch:04d}_acc{acc1:.4f}.pth"
+
+        if len(self._heap) < self.k:
+            # Still room — always save
+            utils.save_on_master(state, ckpt_path)
+            heapq.heappush(self._heap, (-acc1, epoch, str(ckpt_path)))
+        else:
+            worst_neg_acc, worst_epoch, worst_path = self._heap[0]
+            if acc1 > -worst_neg_acc:
+                # New checkpoint is better than the current worst — evict
+                utils.save_on_master(state, ckpt_path)
+                heapq.heapreplace(self._heap, (-acc1, epoch, str(ckpt_path)))
+                # Delete the evicted file (only on main process)
+                if utils.is_main_process() and os.path.exists(worst_path):
+                    os.remove(worst_path)
+                    print(f"[TopK] Evicted checkpoint: {worst_path}")
+            # else: not good enough — skip saving
+
+        print(
+            f"[TopK] Top-{self.k} checkpoints: "
+            + ", ".join(
+                f"epoch={ep} acc={-neg_acc:.4f}"
+                for neg_acc, ep, _ in sorted(self._heap)
+            )
+        )
 
 
 def main(args):
@@ -304,7 +344,6 @@ def main(args):
                        for p in model.parameters() if p.requires_grad)
     print('number of params:', n_parameters)
 
-    pass
     optimizer = create_optimizer(args, model_without_ddp)
     loss_scaler = NativeScaler()
 
@@ -340,14 +379,14 @@ def main(args):
         )
     
     output_dir = Path(args.output_dir)
+
     if args.resume:
         if args.resume.startswith('https'):
             checkpoint = torch.hub.load_state_dict_from_url(
                 args.resume, map_location='cuda', check_hash=True)
         else:
-            checkpoint = torch.load(args.resume, map_location='cuda')
+            checkpoint = torch.load(args.resume, map_location='cuda', weights_only=False)
         model_without_ddp.load_state_dict(checkpoint['model'], strict=True)
-        # model_without_ddp.load_state_dict(checkpoint, strict=False)
         if not args.eval and 'optimizer' in checkpoint and 'lr_scheduler' in checkpoint and 'epoch' in checkpoint:
             optimizer.load_state_dict(checkpoint['optimizer'])
             lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
@@ -357,31 +396,56 @@ def main(args):
                     model_ema, checkpoint['model_ema'])
             if 'scaler' in checkpoint:
                 loss_scaler.load_state_dict(checkpoint['scaler'])
+
     if args.eval:
         test_stats = evaluate(data_loader_val, model, device)
         print(
             f"Accuracy of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
         return
 
+    # ------------------------------------------------------------------
+    # Top-10 checkpoint manager (replaces single checkpoint.pth logic)
+    # ------------------------------------------------------------------
+    topk_manager = TopKCheckpointManager(output_dir, k=10) if args.output_dir else None
+
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
     max_accuracy = 0.0
+
     for epoch in range(args.start_epoch, args.epochs):
         if args.distributed:
             data_loader_train.sampler.set_epoch(epoch)
 
+        # ------------------------------------------------------------------
+        # train_one_epoch must return step-level losses in train_stats.
+        # Expected key: 'step_losses' -> list[float], one entry per step.
+        # If your engine doesn't return it yet, see engine.py patch below.
+        # ------------------------------------------------------------------
         train_stats = train_one_epoch(
             model, criterion, data_loader_train,
             optimizer, device, epoch, loss_scaler,
             args.clip_grad, args.clip_mode, model_ema, mixup_fn,
-            set_training_mode=args.finetune == '',  # keep in eval mode during finetuning
+            set_training_mode=args.finetune == '',
         )
 
         lr_scheduler.step(epoch)
-        if args.output_dir:
-            checkpoint_paths = [output_dir / 'checkpoint.pth']
-            for checkpoint_path in checkpoint_paths:
-                utils.save_on_master({
+
+        # ------------------------------------------------------------------
+        # Validation — run every 4 epochs (same cadence as before)
+        # ------------------------------------------------------------------
+        test_stats = {}
+        if epoch % 4 == 3:
+            test_stats = evaluate(data_loader_val, model, device)
+            print(
+                f"Accuracy of the network on the {len(dataset_val)} test images: "
+                f"{test_stats['acc1']:.1f}%"
+            )
+            max_accuracy = max(max_accuracy, test_stats["acc1"])
+            print(f'Max accuracy: {max_accuracy:.2f}%')
+
+            # ---- Save top-10 checkpoints --------------------------------
+            if args.output_dir:
+                ckpt_state = {
                     'model': model_without_ddp.state_dict(),
                     'optimizer': optimizer.state_dict(),
                     'lr_scheduler': lr_scheduler.state_dict(),
@@ -389,22 +453,25 @@ def main(args):
                     'model_ema': get_state_dict(model_ema),
                     'scaler': loss_scaler.state_dict(),
                     'args': args,
-                }, checkpoint_path)
+                    'acc1': test_stats['acc1'],
+                }
+                topk_manager.update(test_stats['acc1'], epoch, ckpt_state)
 
-        if epoch % 4 == 3:
-            test_stats = evaluate(data_loader_val, model, device)
-            print(
-                f"Accuracy of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
-            max_accuracy = max(max_accuracy, test_stats["acc1"])
-            print(f'Max accuracy: {max_accuracy:.2f}%')
-            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
-                         **{f'test_{k}': v for k, v in test_stats.items()},
-                         'epoch': epoch,
-                         'n_parameters': n_parameters}
-        else:
-            log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
-                         'epoch': epoch,
-                         'n_parameters': n_parameters}
+        # ------------------------------------------------------------------
+        # Logging — every epoch, including per-step losses
+        # ------------------------------------------------------------------
+        # Pull out step-level losses produced by train_one_epoch.
+        # Key 'step_losses' is a list; all other keys are epoch-level scalars.
+        step_losses = train_stats.pop('step_losses', [])
+
+        log_stats = {
+            **{f'train_{k}': v for k, v in train_stats.items()},
+            **{f'test_{k}': v for k, v in test_stats.items()},
+            'epoch': epoch,
+            'n_parameters': n_parameters,
+            # Per-step loss list for this epoch (empty on non-train epochs)
+            'train_step_losses': step_losses,
+        }
 
         if args.output_dir and utils.is_main_process():
             with (output_dir / "log.txt").open("a") as f:

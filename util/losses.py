@@ -8,25 +8,34 @@ class FocalLoss(torch.nn.Module):
         self.gamma = gamma
         self.reduction = reduction
 
-    def forward(self, image_inputs, outputs, targets):
+    def forward(self, outputs, targets):
         if not isinstance(outputs, torch.Tensor):
             outputs, _ = outputs
 
         outputs = outputs.float()
+        
+        # 1. Align Batch Sizes (Handles Repeated Augmentation)
+        if targets.shape[0] != outputs.shape[0]:
+            targets = targets[:outputs.shape[0]]
 
-        if targets.ndim == 1 or (targets.ndim == 2 and targets.shape[1] == 1):
-            # hard labels
-            targets = targets.view(-1).long()
-            ce_loss = F.cross_entropy(outputs, targets, reduction='none')
+        # 2. Check if we are using Mixup (Soft Labels) or Hard Labels
+        if targets.ndim == 1:
+            # --- HARD LABELS CASE ---
+            logpt = F.log_softmax(outputs, dim=1)
+            target_idx = targets.view(-1, 1).long()
+            logpt = logpt.gather(1, target_idx).view(-1)
+            pt = logpt.exp()
+            ce_loss = -logpt
         else:
-            # soft labels from Mixup
-            targets = targets.float()
-            if targets.shape[0] != outputs.shape[0]:
-                targets = targets[:outputs.shape[0]]
+            # --- SOFT LABELS (MIXUP) CASE ---
+            # targets shape is [batch_size, num_classes]
             log_probs = F.log_softmax(outputs, dim=1)
+            # Cross Entropy with soft targets: -sum(p * log(q))
             ce_loss = -(targets * log_probs).sum(dim=1)
+            pt = torch.exp(-ce_loss)
 
-        pt = torch.exp(-ce_loss)
+        # 3. Apply Focal Component
+        # Safety clamp to avoid NaNs
         pt = torch.clamp(pt, min=1e-6, max=1.0)
         focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
 
@@ -36,6 +45,41 @@ class FocalLoss(torch.nn.Module):
             return focal_loss.sum()
         else:
             return focal_loss
+# class FocalLoss(torch.nn.Module):
+#     def __init__(self, alpha=1, gamma=2, reduction='mean'):
+#         super(FocalLoss, self).__init__()
+#         self.alpha = alpha
+#         self.gamma = gamma
+#         self.reduction = reduction
+    # def forward(self, image_inputs, outputs, targets):
+    #     if not isinstance(outputs, torch.Tensor):
+    #         outputs, _ = outputs
+
+    #     outputs = outputs.float()
+
+    #     if targets.ndim == 1 or (targets.ndim == 2 and targets.shape[1] == 1):
+    #         # hard labels
+    #         targets = targets.view(-1).long()
+    #         ce_loss = F.cross_entropy(outputs, targets, reduction='none')
+    #     else:
+    #         # soft labels from Mixup
+    #         targets = targets.float()
+    #         if targets.shape[0] != outputs.shape[0]:
+    #             targets = targets[:outputs.shape[0]]
+    #         log_probs = F.log_softmax(outputs, dim=1)
+    #         ce_loss = -(targets * log_probs).sum(dim=1)
+
+    #     pt = torch.exp(-ce_loss)
+    #     pt = torch.clamp(pt, min=1e-6, max=1.0)
+    #     focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
+
+    #     if self.reduction == 'mean':
+    #         return focal_loss.mean()
+    #     elif self.reduction == 'sum':
+    #         return focal_loss.sum()
+    #     else:
+    #         return focal_loss
+            
 class DistillationLoss(torch.nn.Module):
     """
     This module wraps a standard criterion and adds an extra knowledge distillation loss by
