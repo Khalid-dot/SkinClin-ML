@@ -28,12 +28,40 @@ This project implements a multi-phase transfer learning pipeline to create a mob
 
 ### Phase 1 (ongoing)
 ```bash
-python main.py --model custom_eformerv2_s2 --finetune ./weights/eformer_s2_450.pth --data-set DERMNET --data-path ./dataset/dermnet --epochs 50 --batch-size 16 --lr 1e-4 --distillation-type none
+python main.py \
+  --model custom_eformerv2_s2 \
+  --finetune path_to_weights_of_pretrained_eformerv2_s2.pth \
+  --data-set HAM10000 \
+  --data-path /path/to/dermnet \
+  --epochs 50 \
+  --batch-size 16 \
+  --lr 5e-5 \
+  --warmup-epochs 0 \
+  --min-lr 1e-5 \
+  --weight-decay 1e-4 \
+  --clip-grad 1.0 \
+  --clip-mode norm \
+  --distillation-type none \
+  --output_dir ./output_phase2
 ```
 
 ### Phase 2 (Next Step)
 ```bash
-python main.py --model custom_eformerv2_s2 --finetune ./weights/phase1_results/dermnet_best.pth --data-set HAM10000 --data-path ./dataset/ham10000 --epochs 50 --lr 5e-5 --distillation-type none
+python main.py \
+  --model custom_eformerv2_s2 \
+  --finetune ./output/checkpoint_epoch0099_acc70.5897.pth \
+  --data-set HAM10000 \
+  --data-path /path/to/ham10000 \
+  --epochs 50 \
+  --batch-size 16 \
+  --lr 5e-5 \
+  --warmup-epochs 0 \
+  --min-lr 1e-5 \
+  --weight-decay 1e-4 \
+  --clip-grad 1.0 \
+  --clip-mode norm \
+  --distillation-type none \
+  --output_dir ./output_phase2
 ```
 
 ---
@@ -41,3 +69,8 @@ python main.py --model custom_eformerv2_s2 --finetune ./weights/phase1_results/d
 ## Mobile Target
 * **Inference Speed:** ~1.6ms on mobile NPUs.
 * **Export Formats:** ONNX, CoreML (via `toolbox.py`).
+
+To train with dinov2
+```
+python main.py   --model custom_dinov2_base   --data-set DERMNET   --data-path ./dataset/dermnet   --epochs 100   --batch-size 8   --lr 1e-4   --warmup-epochs 0   --min-lr 1e-5   --weight-decay 1e-4   --clip-grad 1.0   --clip-mode norm   --distillation-type none   --output_dir ./output_dinov2
+```
