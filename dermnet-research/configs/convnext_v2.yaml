@@ -1,0 +1,113 @@
+# ============================================================
+# ConvNeXt V2-Large  —  DermNet 23-class Configuration
+# Pretrained: FCMAE → ImageNet-22k → ImageNet-1k (384px)
+# timm model_name: convnextv2_large.fcmae_ft_in22k_in1k_384
+# ============================================================
+
+model:
+  name: convnextv2_large.fcmae_ft_in22k_in1k_384
+  pretrained: true
+  num_classes: 23
+  drop_path_rate: 0.2          # Stochastic depth rate for Large variant
+  layer_scale_init_value: 1e-6 # LayerScale init (V2 uses GRN, but kept for compat)
+
+data:
+  dataset_root: ./data/dermnet  # expects train/ and test/ subdirs (ImageFolder-style)
+  image_size: 384               # match pretrained resolution
+  num_workers: 8
+  pin_memory: true
+
+  # 23 DermNet classes (top-level taxonomy)
+  classes:
+    - Acne and Rosacea
+    - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+    - Atopic Dermatitis
+    - Bullous Disease
+    - Cellulitis Impetigo and other Bacterial Infections
+    - Eczema
+    - Exanthems and Drug Eruptions
+    - Hair Loss Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs
+    - Light Diseases and Disorders of Pigmentation
+    - Lupus and other Connective Tissue diseases
+    - Melanoma Skin Cancer Nevi and Moles
+    - Nail Fungus and other Nail Disease
+    - Poison Ivy Photos and other Contact Dermatitis
+    - Psoriasis pictures Lichen Planus and related diseases
+    - Scabies Lyme Disease and other Infestations and Bites
+    - Seborrheic Keratoses and other Benign Tumors
+    - Systemic Disease
+    - Tinea Ringworm Candidiasis and other Fungal Infections
+    - Urticaria Hives
+    - Vascular Tumors
+    - Vasculitis
+    - Warts Molluscum and other Viral Infections
+
+  augmentation:
+    train:
+      random_resized_crop: 384
+      horizontal_flip: true
+      vertical_flip: false
+      color_jitter:
+        brightness: 0.2
+        contrast: 0.2
+        saturation: 0.2
+        hue: 0.05
+      random_rotation: 15
+      random_erasing: 0.1
+      mixup_alpha: 0.2          # MixUp augmentation
+      cutmix_alpha: 1.0         # CutMix augmentation
+    val:
+      resize: 432               # ~1.125x then center crop
+      center_crop: 384
+    normalize:
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 50
+  batch_size: 16               # Large model at 384px — adjust per VRAM
+  accumulation_steps: 4        # Effective batch = 64
+
+  optimizer:
+    name: adamw
+    lr: 5.0e-5                 # Fine-tuning LR (lower for pretrained)
+    weight_decay: 0.05
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+
+  scheduler:
+    name: cosine_with_warmup
+    warmup_epochs: 5
+    min_lr: 1.0e-7
+
+  loss:
+    name: label_smoothing_cross_entropy
+    smoothing: 0.1
+
+  # Layer-wise LR decay (LLRD) — deeper layers get smaller LR
+  layer_decay: 0.8
+
+  weighted_sampler: true       # Compensate for class imbalance
+  class_weights: auto          # Computed from train split frequencies
+
+  mixed_precision: true        # torch.cuda.amp (fp16)
+  gradient_clipping: 1.0
+
+  # Checkpointing
+  save_dir: ./checkpoints/convnextv2_large
+  save_top_k: 3
+  monitor_metric: val/acc_top1
+  early_stopping_patience: 10
+
+evaluation:
+  batch_size: 32
+  tta: true                    # Test-Time Augmentation (5-crop)
+  confusion_matrix: true
+  output_dir: ./results/convnextv2_large
+
+logging:
+  use_wandb: false
+  use_tensorboard: true
+  log_dir: ./runs/convnextv2_large
+  log_interval: 10             # steps
