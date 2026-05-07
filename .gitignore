@@ -6,4 +6,6 @@ dataset/
 weights/
 output/
 *.pth
-*.pt
+*.pt/inference_outputs/
+git
+.venv/
