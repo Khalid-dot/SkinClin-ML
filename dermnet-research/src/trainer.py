@@ -14,8 +14,9 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
-from src.utils.losses import build_loss, SupConLoss
+from src.utils.losses import build_loss, SupConLoss, CombinedLoss
 from src.data_loader import CONFUSED_CLASS_INDICES
 
 
@@ -54,25 +55,47 @@ def accuracy(logits: torch.Tensor, labels: torch.Tensor, topk=(1, 5)):
     }
 
 class CheckpointManager:
-    def __init__(self, save_dir: str, top_k: int = 3, metric_mode: str = "max") -> None:
-        self.save_dir    = Path(save_dir)
+    def __init__(
+        self,
+        save_dir: str,
+        top_k: int = 3,
+        metric_mode: str = "max",
+        periodic_every: int = 5,
+    ) -> None:
+        self.save_dir       = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
-        self.top_k       = top_k
-        self.mode        = metric_mode
-        self.best_scores: list[tuple[float, str]] = []  # (score, path)
+        self.top_k          = top_k
+        self.mode           = metric_mode
+        self.periodic_every = periodic_every          # save every N epochs unconditionally
+        self.best_scores: list[tuple[float, str]] = []
 
     def save(self, state: dict, epoch: int, score: float) -> None:
+        """Save when val metric improves. Keeps top-k, removes the rest."""
         ckpt_path = self.save_dir / f"epoch{epoch:03d}_score{score:.4f}.pt"
         torch.save(state, ckpt_path)
 
         self.best_scores.append((score, str(ckpt_path)))
         self.best_scores.sort(key=lambda x: x[0], reverse=(self.mode == "max"))
 
-        # Prune if we exceed top_k
+        # Prune — never delete best.pt (written separately) or periodic checkpoints
         while len(self.best_scores) > self.top_k:
             _, old_path = self.best_scores.pop()
             if os.path.exists(old_path):
                 os.remove(old_path)
+
+    def save_best(self, state: dict) -> str:
+        """Overwrite best.pt whenever val metric improves."""
+        best_path = self.save_dir / "best.pt"
+        torch.save(state, best_path)
+        return str(best_path)
+
+    def save_periodic(self, state: dict, epoch: int) -> Optional[str]:
+        """Save every `periodic_every` epochs regardless of metric."""
+        if self.periodic_every <= 0 or epoch % self.periodic_every != 0:
+            return None
+        path = self.save_dir / f"periodic_epoch{epoch:03d}.pt"
+        torch.save(state, path)
+        return str(path)
 
     @property
     def best_score(self) -> float:
@@ -82,9 +105,7 @@ class CheckpointManager:
 
     @property
     def best_ckpt_path(self) -> Optional[str]:
-        if not self.best_scores:
-            return None
-        return self.best_scores[0][1]
+        return str(self.save_dir / "best.pt") if (self.save_dir / "best.pt").exists() else None
 
 
 class DermNetTrainer:
@@ -158,8 +179,9 @@ class DermNetTrainer:
  
         ckpt_cfg   = training_cfg
         self.ckpt_mgr = CheckpointManager(
-            save_dir = ckpt_cfg.get("save_dir", "./checkpoints/convnextv2_large"),
-            top_k    = ckpt_cfg.get("save_top_k", 3),
+            save_dir       = ckpt_cfg.get("save_dir", "./checkpoints/convnextv2_large"),
+            top_k          = ckpt_cfg.get("save_top_k", 3),
+            periodic_every = ckpt_cfg.get("save_every_n_epochs", 5),
         )
 
         log_cfg = cfg.get("logging", {})
@@ -174,33 +196,56 @@ class DermNetTrainer:
  
     def _train_epoch(self, epoch: int) -> dict[str, float]:
         self.model.train()
-        total_loss = 0.0
-        t0         = time.time()
+        total_loss    = 0.0
+        total_focal   = 0.0
+        total_lsce    = 0.0
+        total_supcon  = 0.0   # raw SupCon (before weight)
+        t0            = time.time()
+
+        # Detect whether the criterion exposes focal/ls-ce components
+        _is_combined = isinstance(self.criterion, CombinedLoss)
 
         self.optimizer.zero_grad()
 
-        for step, (images, targets) in enumerate(self.train_loader):
+        n_batches = len(self.train_loader)
+        pbar = tqdm(
+            self.train_loader,
+            desc          = f"Epoch {epoch:03d} [train]",
+            total         = n_batches,
+            unit          = "batch",
+            dynamic_ncols = True,
+            leave         = False,
+        )
+
+        for step, (images, targets) in enumerate(pbar):
             images  = images.to(self.device, non_blocking=True)
             targets = targets.to(self.device, non_blocking=True)
 
             with autocast("cuda", enabled=self.mixed_precision):
                 # Single backbone pass — features reused for both head and SupCon.
-                # Avoids the 2× compute cost of calling forward() + forward_features() separately.
                 features = self.model.forward_features(images)   # (B, 1536)
                 logits   = self.model.head(features)             # (B, 23)
-                cls_loss = self.criterion(logits, targets)
 
-                # SupCon: only on hard-label batches (dim==1) and only for confused classes
-                supcon_contrib = 0.0
+                # Classification loss — expose focal/ls-ce split when using CombinedLoss
+                if _is_combined:
+                    cls_loss, focal_val, lsce_val = self.criterion(logits, targets, return_components=True)
+                else:
+                    cls_loss  = self.criterion(logits, targets)
+                    focal_val = cls_loss
+                    lsce_val  = cls_loss
+
+                # SupCon: only on hard-label batches and only for confused classes
+                raw_supcon     = torch.tensor(0.0, device=self.device)
+                supcon_contrib = torch.tensor(0.0, device=self.device)
                 if self.supcon_criterion is not None and targets.dim() == 1:
                     confused_mask = torch.tensor(
                         [int(lbl.item()) in CONFUSED_CLASS_INDICES for lbl in targets],
                         device=self.device, dtype=torch.bool,
                     )
                     if confused_mask.sum() >= 2:
-                        normed   = F.normalize(features[confused_mask].detach(), dim=-1)
-                        sc_loss  = self.supcon_criterion(normed, targets[confused_mask])
-                        supcon_contrib = self.supcon_weight * sc_loss
+                        normed         = F.normalize(features[confused_mask].detach(), dim=-1)
+                        raw_supcon     = self.supcon_criterion(normed, targets[confused_mask])
+                        supcon_contrib = self.supcon_weight * raw_supcon
 
                 loss = (cls_loss + supcon_contrib) / self.accum_steps
 
@@ -215,18 +260,38 @@ class DermNetTrainer:
                 self.optimizer.zero_grad()
                 self.global_step += 1
 
-                # Logging
                 if self.writer and self.global_step % self.log_interval == 0:
                     current_lr = self.scheduler.get_last_lr()[0]
-                    self.writer.add_scalar("train/loss",   loss.item() * self.accum_steps, self.global_step)
-                    self.writer.add_scalar("train/lr",     current_lr,                     self.global_step)
+                    self.writer.add_scalar("train/loss",        loss.item() * self.accum_steps, self.global_step)
+                    self.writer.add_scalar("train/focal",       focal_val.item(),               self.global_step)
+                    self.writer.add_scalar("train/lsce",        lsce_val.item(),                self.global_step)
+                    self.writer.add_scalar("train/supcon_raw",  raw_supcon.item(),              self.global_step)
+                    self.writer.add_scalar("train/supcon_wtd",  supcon_contrib.item(),          self.global_step)
+                    self.writer.add_scalar("train/lr",          current_lr,                     self.global_step)
 
-            total_loss += loss.item() * self.accum_steps
+            batch_loss    = loss.item() * self.accum_steps
+            total_loss   += batch_loss
+            total_focal  += focal_val.item()
+            total_lsce   += lsce_val.item()
+            total_supcon += raw_supcon.item()
 
+            pbar.set_postfix(
+                loss   = f"{batch_loss:.3f}",
+                focal  = f"{focal_val.item():.3f}",
+                lsce   = f"{lsce_val.item():.3f}",
+                supcon = f"{raw_supcon.item():.3f}",
+                wtd_sc = f"{supcon_contrib.item():.3f}",
+                lr     = f"{self.scheduler.get_last_lr()[0]:.2e}",
+            )
+
+        pbar.close()
         elapsed = time.time() - t0
         return {
-            "loss":    total_loss / len(self.train_loader),
-            "elapsed": elapsed,
+            "loss":        total_loss   / n_batches,
+            "focal":       total_focal  / n_batches,
+            "lsce":        total_lsce   / n_batches,
+            "supcon_raw":  total_supcon / n_batches,
+            "elapsed":     elapsed,
         }
  
     @torch.no_grad()
@@ -237,7 +302,15 @@ class DermNetTrainer:
         top5_sum   = 0.0
         n_batches  = 0
 
-        for images, targets in self.val_loader:
+        pbar = tqdm(
+            self.val_loader,
+            desc          = "           [val]  ",
+            unit          = "batch",
+            dynamic_ncols = True,
+            leave         = False,
+        )
+
+        for images, targets in pbar:
             images  = images.to(self.device, non_blocking=True)
             targets = targets.to(self.device, non_blocking=True)
 
@@ -251,6 +324,12 @@ class DermNetTrainer:
             top5_sum   += accs["top5"]
             n_batches  += 1
 
+            pbar.set_postfix(
+                loss = f"{loss.item():.4f}",
+                top1 = f"{accs['top1']:.2f}%",
+            )
+
+        pbar.close()
         return {
             "loss":     total_loss / n_batches,
             "acc_top1": top1_sum   / n_batches,
@@ -282,31 +361,37 @@ class DermNetTrainer:
 
             print(
                 f"[Epoch {epoch:03d}/{self.epochs}]  "
-                f"train_loss={train_metrics['loss']:.4f}  "
-                f"val_loss={val_metrics['loss']:.4f}  "
-                f"val_top1={val_metrics['acc_top1']:.2f}%  "
-                f"val_top5={val_metrics['acc_top5']:.2f}%  "
-                f"({train_metrics['elapsed']:.1f}s)"
+                f"loss={train_metrics['loss']:.4f}  "
+                f"focal={train_metrics['focal']:.4f}  "
+                f"lsce={train_metrics['lsce']:.4f}  "
+                f"supcon={train_metrics['supcon_raw']:.4f}  "
+                f"| val={val_metrics['loss']:.4f}  "
+                f"top1={val_metrics['acc_top1']:.2f}%  "
+                f"top5={val_metrics['acc_top5']:.2f}%  "
+                f"({train_metrics['elapsed']:.0f}s)"
             )
 
             # ── Checkpoint ─────────────────────────────────────────────
             score = val_metrics["acc_top1"]
+            state = {
+                "epoch":       epoch,
+                "model_state": self.model.state_dict(),
+                "optim_state": self.optimizer.state_dict(),
+                "val_metrics": val_metrics,
+                "cfg":         self.cfg,
+            }
+
             if score > self.ckpt_mgr.best_score:
                 self._no_improve_count = 0
-                self.ckpt_mgr.save(
-                    state = {
-                        "epoch":       epoch,
-                        "model_state": self.model.state_dict(),
-                        "optim_state": self.optimizer.state_dict(),
-                        "val_metrics": val_metrics,
-                        "cfg":         self.cfg,
-                    },
-                    epoch = epoch,
-                    score = score,
-                )
-                print(f"  ✓ New best checkpoint  val_top1={score:.2f}%")
+                self.ckpt_mgr.save(state, epoch=epoch, score=score)
+                self.ckpt_mgr.save_best(state)
+                print(f"  ✓ New best  val_top1={score:.2f}%  → best.pt + top-k saved")
             else:
-                self._no_improve_count += 1 
+                self._no_improve_count += 1
+
+            periodic_path = self.ckpt_mgr.save_periodic(state, epoch=epoch)
+            if periodic_path:
+                print(f"  ↓ Periodic checkpoint  epoch={epoch}  → {Path(periodic_path).name}")
         # early stop
             if self._no_improve_count >= self.early_stop_patience:
                 print(f"\n  Early stopping triggered after {epoch} epochs.")

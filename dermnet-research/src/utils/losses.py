@@ -371,9 +371,18 @@ class CombinedLoss(nn.Module):
         self.focal     = FocalLoss(gamma=gamma, alpha=alpha, num_classes=num_classes)
         self.ls_ce     = LabelSmoothingCrossEntropy(smoothing=smoothing, num_classes=num_classes)
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        return self.w_focal * self.focal(logits, targets) + \
-               self.w_ls   * self.ls_ce(logits, targets)
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        return_components: bool = False,
+    ):
+        focal_val = self.focal(logits, targets)
+        ls_val    = self.ls_ce(logits, targets)
+        combined  = self.w_focal * focal_val + self.w_ls * ls_val
+        if return_components:
+            return combined, focal_val, ls_val
+        return combined
 
 
 # ──────────────────────────────────────────────────────────────────────────────

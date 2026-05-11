@@ -24,6 +24,8 @@ from typing import Optional
 
 import numpy as np
 from PIL import Image
+from scipy.fft import dctn
+from tqdm import tqdm
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -39,9 +41,11 @@ def phash(img_path: Path, hash_size: int = 8) -> str:
         img = img.resize((hash_size * 4, hash_size * 4), Image.LANCZOS)
         pixels = np.array(img, dtype=float)
 
-        # DCT per row then per column (2-D DCT approximation)
-        dct_rows = np.fft.fft2(pixels)
-        dct_low  = dct_rows[:hash_size, :hash_size].real
+        # Proper 2-D DCT-II (orthonormal); low-frequency top-left corner used as fingerprint.
+        # np.fft.fft2 was wrong here: FFT DC component >> AC components, biasing avg and
+        # producing all-zero hashes for every image (Hamming dist ≈ 0 for all pairs).
+        dct_2d  = dctn(pixels, norm="ortho")
+        dct_low = dct_2d[:hash_size, :hash_size]
 
         avg   = dct_low.mean()
         bits  = (dct_low > avg).flatten()
@@ -60,11 +64,12 @@ def hamming_distance(h1: str, h2: str) -> int:
 # ──────────────────────────────────────────────────────────────────────────────
 def find_exact_duplicates(directory: Path) -> dict[str, list[Path]]:
     """Group files by MD5 hash. Returns dict of hash → list of paths."""
+    exts = {".jpg", ".jpeg", ".png", ".bmp"}
+    all_files  = [f for f in directory.rglob("*") if f.is_file() and f.suffix.lower() in exts]
     md5_groups: dict[str, list[Path]] = defaultdict(list)
-    for f in directory.rglob("*"):
-        if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}:
-            md5 = hashlib.md5(f.read_bytes()).hexdigest()
-            md5_groups[md5].append(f)
+    for f in tqdm(all_files, desc=f"MD5 {directory.name:5s}", unit="file", dynamic_ncols=True):
+        md5 = hashlib.md5(f.read_bytes()).hexdigest()
+        md5_groups[md5].append(f)
     return {k: v for k, v in md5_groups.items() if len(v) > 1}
 
 
@@ -74,38 +79,57 @@ def find_exact_duplicates(directory: Path) -> dict[str, list[Path]]:
 def find_cross_split_near_dupes(
     train_dir: Path,
     test_dir:  Path,
-    threshold: int = 10,      # Hamming distance threshold
+    threshold: int = 10,
 ) -> list[tuple[Path, Path, int]]:
     """
     Detect images that appear in both train and test with perceptual similarity.
+
+    Uses vectorised numpy matrix multiplication to compute all N_train × N_test
+    Hamming distances in one BLAS call (~seconds) instead of a Python nested loop
+    (~hours).  For binary hash vectors of length D:
+        hamming(a, b) = a.sum() + b.sum() - 2 * dot(a, b)
+    which lets us compute the full (N_test, N_train) distance matrix at once.
 
     Returns list of (train_path, test_path, hamming_dist) tuples.
     """
     exts = {".jpg", ".jpeg", ".png", ".bmp"}
 
+    train_files = [f for f in train_dir.rglob("*") if f.is_file() and f.suffix.lower() in exts]
+    test_files  = [f for f in test_dir.rglob("*")  if f.is_file() and f.suffix.lower() in exts]
+
+    def _hash_to_vec(h: str) -> np.ndarray:
+        return np.frombuffer(h.encode(), dtype=np.uint8) - ord("0")  # "0"/"1" → 0/1
+
     print("Computing pHash for train images …")
-    train_hashes = {
-        f: phash(f)
-        for f in train_dir.rglob("*")
-        if f.is_file() and f.suffix.lower() in exts
-    }
+    train_paths, train_vecs = [], []
+    for f in tqdm(train_files, desc="pHash train", unit="img", dynamic_ncols=True):
+        train_paths.append(f)
+        train_vecs.append(_hash_to_vec(phash(f)))
 
     print("Computing pHash for test images …")
-    test_hashes = {
-        f: phash(f)
-        for f in test_dir.rglob("*")
-        if f.is_file() and f.suffix.lower() in exts
-    }
+    test_paths, test_vecs = [], []
+    for f in tqdm(test_files, desc="pHash test ", unit="img", dynamic_ncols=True):
+        test_paths.append(f)
+        test_vecs.append(_hash_to_vec(phash(f)))
 
-    print(f"Comparing {len(train_hashes)} train × {len(test_hashes)} test images …")
-    near_dupes: list[tuple[Path, Path, int]] = []
+    # Build (N, 64) int16 matrices
+    A = np.array(train_vecs, dtype=np.int16)   # (N_train, 64)
+    B = np.array(test_vecs,  dtype=np.int16)   # (N_test,  64)
 
-    for test_path, test_h in test_hashes.items():
-        for train_path, train_h in train_hashes.items():
-            dist = hamming_distance(train_h, test_h)
-            if dist <= threshold:
-                near_dupes.append((train_path, test_path, dist))
+    print(f"Vectorised compare: {len(train_paths)} train × {len(test_paths)} test …")
 
+    # hamming[i,j] = A[i].sum() + B[j].sum() - 2 * dot(A[i], B[j])
+    a_sum = A.sum(axis=1)                      # (N_train,)
+    b_sum = B.sum(axis=1)                      # (N_test,)
+    dot   = B.astype(np.int32) @ A.T.astype(np.int32)   # (N_test, N_train)
+    dist_matrix = b_sum[:, None] + a_sum[None, :] - 2 * dot  # (N_test, N_train)
+
+    test_idx, train_idx = np.where(dist_matrix <= threshold)
+
+    near_dupes = [
+        (train_paths[ti], test_paths[bi], int(dist_matrix[bi, ti]))
+        for bi, ti in zip(test_idx, train_idx)
+    ]
     return near_dupes
 
 
@@ -135,9 +159,10 @@ def deduplicate_dataset(
     print("\n[1/3] Checking exact duplicates in train …")
     train_dupes = find_exact_duplicates(train_dir)
     for paths in train_dupes.values():
-        for dup in paths[1:]:    # keep first, remove rest
+        for dup in paths[1:]:
             summary["exact_train"] += 1
             summary["removed"].append(str(dup))
+    print(f"      Found {summary['exact_train']} exact duplicates in train")
 
     # ── 2. Exact within test ──────────────────────────────────────────────
     print("[2/3] Checking exact duplicates in test …")
@@ -146,6 +171,7 @@ def deduplicate_dataset(
         for dup in paths[1:]:
             summary["exact_test"] += 1
             summary["removed"].append(str(dup))
+    print(f"      Found {summary['exact_test']} exact duplicates in test")
 
     # ── 3. Cross-split near-dupes ─────────────────────────────────────────
     print("[3/3] Checking cross-split near-duplicates …")
@@ -153,7 +179,8 @@ def deduplicate_dataset(
     for _, test_path, dist in cross_dupes:
         summary["cross_near_dupes"] += 1
         summary["removed"].append(str(test_path))
-        print(f"  Near-dupe  dist={dist:2d}  {test_path.name}")
+        tqdm.write(f"  Near-dupe  dist={dist:2d}  {test_path.name}")
+    print(f"      Found {summary['cross_near_dupes']} cross-split near-duplicates")
 
     # Build set of paths to exclude
     exclude = set(summary["removed"])
@@ -161,12 +188,20 @@ def deduplicate_dataset(
     # ── Copy clean files ──────────────────────────────────────────────────
     if not dry_run:
         for split, src_dir in [("train", train_dir), ("test", test_dir)]:
-            for f in src_dir.rglob("*"):
-                if f.is_file() and str(f) not in exclude:
-                    rel   = f.relative_to(src_dir.parent)
-                    dest  = output_dir / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(f, dest)
+            all_files = [f for f in src_dir.rglob("*") if f.is_file()]
+            n_skip    = sum(1 for f in all_files if str(f) in exclude)
+            print(f"\nCopying {split}: {len(all_files) - n_skip} files → {output_dir / split}  ({n_skip} excluded)")
+
+            # Pre-create all class subdirectories to avoid per-file mkdir overhead
+            for f in all_files:
+                dest_dir = output_dir / f.relative_to(src_dir.parent).parent
+                dest_dir.mkdir(parents=True, exist_ok=True)
+
+            for f in tqdm(all_files, desc=f"Copy {split:5s}", unit="file", dynamic_ncols=True):
+                if str(f) in exclude:
+                    continue
+                dest = output_dir / f.relative_to(src_dir.parent)
+                shutil.copy2(f, dest)
 
     print(f"\nDeduplication summary:")
     print(f"  Exact dupes removed (train): {summary['exact_train']}")

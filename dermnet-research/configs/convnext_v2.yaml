@@ -12,7 +12,7 @@ model:
   layer_scale_init_value: 1e-6 # LayerScale init (V2 uses GRN, but kept for compat)
 
 data:
-  dataset_root: ./dataset        # expects train/ and test/ subdirs (ImageFolder-style)
+  dataset_root: /home/nouman-ejaz/Documents/skin_analysis/Skin_analysis/dermnet-research/dataset_final        # expects train/ and test/ subdirs (ImageFolder-style)
   image_size: 384               # match pretrained resolution
   num_workers: 8
   pin_memory: true
@@ -47,18 +47,20 @@ data:
   augmentation:
     train:
       random_resized_crop: 384
+      random_resized_crop_scale: [0.6, 1.0]  # wider scale range — forces model to work at different zoom levels
       horizontal_flip: true
-      vertical_flip: false
+      vertical_flip: true                    # skin lesions have no canonical orientation
       color_jitter:
-        brightness: 0.2
-        contrast: 0.2
-        saturation: 0.2
-        hue: 0.05
-      random_rotation: 15
-      random_erasing: 0.1
-      mixup_alpha: 0.2          # MixUp augmentation
-      cutmix_alpha: 1.0         # CutMix augmentation
-      mixup_cutmix_prob: 0.5    # probability of applying any mix augmentation (0.5 → 50% clean batches)
+        brightness: 0.3
+        contrast: 0.3
+        saturation: 0.3
+        hue: 0.05                            # keep hue tight — hue shift can change erythema appearance
+      random_rotation: 30                    # 15° was too conservative; lesions appear at arbitrary angles
+      random_grayscale: 0.05                 # rarely, drop to grayscale — teaches texture-over-color features
+      random_erasing: 0.2                    # increased from 0.1 — helps with occlusion robustness
+      mixup_alpha: 0.4                       # increased from 0.2 — stronger inter-class mixing for 19k dataset
+      cutmix_alpha: 1.0                      # CutMix augmentation
+      mixup_cutmix_prob: 0.5                 # probability of applying any mix augmentation
     val:
       resize: 432               # ~1.125x then center crop
       center_crop: 384
@@ -104,7 +106,8 @@ training:
 
   # Checkpointing
   save_dir: ./checkpoints/convnextv2_large
-  save_top_k: 3
+  save_top_k: 3                  # keep top-k best scored checkpoints
+  save_every_n_epochs: 5         # also save periodic_epochXXX.pt every N epochs
   monitor_metric: val/acc_top1
   early_stopping_patience: 10
 

@@ -85,6 +85,7 @@ from typing import Optional
 
 import numpy as np
 from PIL import Image, ImageOps, ImageEnhance, ImageFilter, UnidentifiedImageError
+from tqdm import tqdm
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -129,12 +130,10 @@ def validate_dataset(
     """
     issues = defaultdict(list)
 
-    for img_path in sorted(root.rglob("*")):
-        if not img_path.is_file():
-            continue
-        if img_path.suffix.lower() not in SUPPORTED_EXTS:
-            continue
+    all_files = [p for p in sorted(root.rglob("*"))
+                 if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS]
 
+    for img_path in tqdm(all_files, desc="Validating", unit="img", dynamic_ncols=True):
         # Zero-byte
         if img_path.stat().st_size == 0:
             issues["zero_byte"].append(img_path)
@@ -211,12 +210,10 @@ def convert_dataset(
     skipped   = 0
     errors    = []
 
-    for img_path in sorted(src_root.rglob("*")):
-        if not img_path.is_file():
-            continue
-        if img_path.suffix.lower() not in SUPPORTED_EXTS:
-            continue
+    all_files = [p for p in sorted(src_root.rglob("*"))
+                 if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS]
 
+    for img_path in tqdm(all_files, desc="Converting", unit="img", dynamic_ncols=True):
         # Mirror directory structure
         rel      = img_path.relative_to(src_root)
         dst_path = (dst_root / rel).with_suffix(OUTPUT_EXT)
@@ -324,10 +321,9 @@ def oversample_minority_classes(
 
     summary = {}
 
-    for class_dir in sorted(root.iterdir()):
-        if not class_dir.is_dir():
-            continue
+    class_dirs = [d for d in sorted(root.iterdir()) if d.is_dir()]
 
+    for class_dir in tqdm(class_dirs, desc="Oversampling classes", unit="class", dynamic_ncols=True):
         # Collect existing images
         images = [
             p for p in class_dir.iterdir()
@@ -342,13 +338,11 @@ def oversample_minority_classes(
             summary[class_dir.name] = {"original": n_orig, "added": 0, "final": n_orig}
             continue
 
-        print(f"  [{class_dir.name[:40]:<40}] {n_orig:>4} → augmenting +{n_needed}")
-
         added = 0
         # Cycle through augmentation ops
         op_cycle = (AUG_OPS * ((n_needed // len(AUG_OPS)) + 2))[:n_needed]
 
-        for i, op in enumerate(op_cycle):
+        for i, op in tqdm(enumerate(op_cycle), total=n_needed, desc=f"  {class_dir.name[:30]}", leave=False, unit="img"):
             src_path  = random.choice(images)
             stem      = src_path.stem
             dst_path  = class_dir / f"{stem}_aug_{op}_{i:04d}{OUTPUT_EXT}"
@@ -363,7 +357,7 @@ def oversample_minority_classes(
                 aug.save(dst_path, "JPEG", quality=OUTPUT_QUALITY)
                 added += 1
             except Exception as e:
-                print(f"    [WARN] Failed to augment {src_path.name} with {op}: {e}")
+                tqdm.write(f"    [WARN] {class_dir.name[:20]}/{src_path.name} op={op}: {e}")
 
         summary[class_dir.name] = {
             "original": n_orig,

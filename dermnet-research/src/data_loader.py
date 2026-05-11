@@ -99,27 +99,28 @@ CONFUSED_CLASS_INDICES: frozenset[int] = frozenset({3, 4, 5, 6, 7, 8, 9, 10, 13,
 def build_train_transforms(image_size: int = 384) -> T.Compose:
     """
     Augmentation pipeline for training.
-    Aggressive augmentation is important given DermNet's limited ~15k train set.
+    Aggressive augmentation is important given DermNet's ~19k train set and 196M-param model.
     """
     return T.Compose([
         T.RandomResizedCrop(
             image_size,
-            scale=(0.5, 1.0),         # wider crop scale for diversity
+            scale=(0.5, 1.0),
             ratio=(0.75, 1.33),
             interpolation=T.InterpolationMode.BICUBIC,
         ),
         T.RandomHorizontalFlip(p=0.5),
-        T.RandomVerticalFlip(p=0.1),  # skin lesions can appear in any orientation
+        T.RandomVerticalFlip(p=0.3),   # 0.1→0.3: skin lesions have no canonical orientation
         T.ColorJitter(
-            brightness=0.2,
-            contrast=0.2,
-            saturation=0.2,
-            hue=0.05,
+            brightness=0.3,
+            contrast=0.3,
+            saturation=0.3,
+            hue=0.05,                  # keep tight — hue shift alters erythema/pigmentation appearance
         ),
-        T.RandomRotation(degrees=15),
+        T.RandomRotation(degrees=30),  # 15→30: lesions appear at arbitrary angles
+        T.RandomGrayscale(p=0.05),     # rarely drop colour — teaches texture-over-colour features
         T.ToTensor(),
         T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-        T.RandomErasing(p=0.1, scale=(0.02, 0.15)),  # simulate occlusions
+        T.RandomErasing(p=0.2, scale=(0.02, 0.20)),  # 0.1→0.2, wider patch: simulate occlusions
     ])
 
 
