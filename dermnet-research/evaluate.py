@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import csv
 from pathlib import Path
+from typing import Optional
 
 import matplotlib
 matplotlib.use("Agg")
@@ -43,8 +44,11 @@ from sklearn.metrics import (
     classification_report,
     confusion_matrix,
     ConfusionMatrixDisplay,
+    f1_score,
 )
-from torch.cuda.amp import autocast
+from sklearn.model_selection import train_test_split
+from torch.amp import autocast   # torch.cuda.amp deprecated in PyTorch ≥ 2.4
+from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
 
 from src.data_loader     import build_val_transforms, DERMNET_CLASSES, NUM_CLASSES
@@ -90,7 +94,7 @@ def run_inference(
     for images, labels in loader:
         images = images.to(device, non_blocking=True)
 
-        with autocast(enabled=mixed_precision):
+        with autocast("cuda", enabled=mixed_precision):
             logits = model(images)
             probs  = F.softmax(logits, dim=-1)
 
@@ -154,7 +158,7 @@ def run_tta_inference(
         # Merge batch and crop dimensions
         flat = batch_tensors.view(B * 10, 3, image_size, image_size)
 
-        with autocast(enabled=mixed_precision):
+        with autocast("cuda", enabled=mixed_precision):
             logits = model(flat)           # (B*10, C)
             probs  = F.softmax(logits, -1) # (B*10, C)
 
@@ -237,6 +241,90 @@ def save_classification_report(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Per-class threshold calibration
+# ──────────────────────────────────────────────────────────────────────────────
+def calibrate_thresholds(
+    labels: np.ndarray,
+    probs: np.ndarray,
+    class_names: list[str],
+    n_thresholds: int = 100,
+    output_path: Optional[str] = None,
+) -> np.ndarray:
+    """
+    Sweep 100 probability thresholds per class and select the one that
+    maximises per-class F1 on `labels` / `probs`.
+
+    Run this on the held-out validation split (not the test set) to avoid
+    optimistic bias.  The returned thresholds are then applied to test probs
+    via `predict_with_thresholds`.
+
+    Args:
+        labels      : (N,) ground-truth integer class indices.
+        probs       : (N, C) softmax probability matrix.
+        class_names : List of C class name strings.
+        n_thresholds: Number of threshold candidates per class (default 100).
+        output_path : Optional CSV path to save threshold table.
+
+    Returns:
+        thresholds: np.ndarray of shape (C,) — best threshold per class.
+    """
+    num_classes = probs.shape[1]
+    sweep = np.linspace(0.05, 0.95, n_thresholds)
+    best_thresholds = np.full(num_classes, 0.5)
+    rows = []
+
+    print(f"\n{'='*62}")
+    print(f"  Per-class threshold calibration  ({n_thresholds} candidates)")
+    print(f"{'='*62}")
+    print(f"  {'cls':>3}  {'class name':<40}  {'thresh':>6}  {'F1':>6}")
+    print(f"  {'-'*60}")
+
+    for c in range(num_classes):
+        y_true = (labels == c).astype(int)
+        f1s = [
+            f1_score(y_true, (probs[:, c] >= t).astype(int), zero_division=0)
+            for t in sweep
+        ]
+        best_t  = float(sweep[int(np.argmax(f1s))])
+        best_f1 = float(max(f1s))
+        best_thresholds[c] = best_t
+
+        marker = " ←" if best_f1 < 0.65 else ""
+        print(f"  [{c:02d}] {class_names[c][:40]:<40}  {best_t:.3f}  {best_f1:.3f}{marker}")
+        rows.append([class_names[c], f"{best_t:.4f}", f"{best_f1:.4f}"])
+
+    if output_path:
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["class", "best_threshold", "best_val_f1"])
+            writer.writerows(rows)
+        print(f"\n  Threshold table saved to {output_path}")
+
+    return best_thresholds
+
+
+def predict_with_thresholds(probs: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """
+    Soft-threshold prediction: assign the class with the largest positive margin
+    over its per-class threshold (prob_c - threshold_c).
+
+    This naturally raises recall for conservative classes (high threshold →
+    needs more confidence) and lowers it for over-predicting ones (low threshold).
+    Falls back to argmax, so it always produces a valid prediction.
+
+    Args:
+        probs      : (N, C) softmax probabilities.
+        thresholds : (C,) per-class thresholds from `calibrate_thresholds`.
+
+    Returns:
+        preds: (N,) predicted class indices.
+    """
+    margin = probs - thresholds[np.newaxis, :]   # (N, C)  signed margin
+    return margin.argmax(axis=1)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────────────────────────────────────
 def main() -> None:
@@ -244,6 +332,9 @@ def main() -> None:
     parser.add_argument("--config",     required=True,  help="YAML config path")
     parser.add_argument("--checkpoint", required=True,  help="Model checkpoint (.pt)")
     parser.add_argument("--tta",        action="store_true", help="Use 5-crop TTA")
+    parser.add_argument("--calibrate",  action="store_true",
+                        help="Per-class threshold calibration on the val split "
+                             "(same stratified split used during training, seed=42)")
     parser.add_argument("--gradcam",    action="store_true", help="Generate GradCAM overlays")
     parser.add_argument("--gradcam_n",  type=int, default=20,
                         help="Number of misclassified samples to visualise with GradCAM")
@@ -307,6 +398,55 @@ def main() -> None:
     print(f"  Top-5 Accuracy : {top5:.2f}%")
     print(f"\n{classification_report(labels, preds, target_names=class_names, zero_division=0)}")
 
+    # ── Per-class threshold calibration ───────────────────────────────────
+    use_calibrate = args.calibrate or cfg.get("evaluation", {}).get("calibrate_thresholds", False)
+    if use_calibrate:
+        # Re-create the same val split used during training (seed=42, same ratio)
+        train_root   = Path(data_cfg["dataset_root"]) / "train"
+        val_split    = data_cfg.get("val_split", 0.15)
+        val_full_ds  = ImageFolder(str(train_root), transform=build_val_transforms(image_size))
+        _, val_idx   = train_test_split(
+            range(len(val_full_ds.targets)),
+            test_size    = val_split,
+            stratify     = val_full_ds.targets,
+            random_state = 42,
+        )
+        val_subset = Subset(val_full_ds, val_idx)
+        val_cal_loader = DataLoader(
+            val_subset,
+            batch_size  = eval_cfg.get("batch_size", 32),
+            shuffle     = False,
+            num_workers = data_cfg.get("num_workers", 4),
+            pin_memory  = True,
+        )
+
+        print("\n[Calibrate] Running inference on val split …")
+        _, val_labels, val_probs = run_inference(model, val_cal_loader, device, mixed_precision)
+
+        thresholds = calibrate_thresholds(
+            val_labels, val_probs, class_names,
+            output_path=str(output_dir / "calibrated_thresholds.csv"),
+        )
+
+        cal_preds = predict_with_thresholds(probs, thresholds)
+        cal_top1  = (cal_preds == labels).mean() * 100
+
+        print(f"\n{'='*55}")
+        print(f"  Calibrated Results  (val-tuned thresholds)")
+        print(f"{'='*55}")
+        print(f"  Top-1 Accuracy (calibrated) : {cal_top1:.2f}%  "
+              f"(Δ {cal_top1 - top1:+.2f}% vs uncalibrated)")
+        print(f"\n{classification_report(labels, cal_preds, target_names=class_names, zero_division=0)}")
+
+        save_confusion_matrix(
+            labels, cal_preds, class_names,
+            output_path=str(output_dir / "confusion_matrix_calibrated.png"),
+        )
+        save_classification_report(
+            labels, cal_preds, class_names,
+            output_path=str(output_dir / "classification_report_calibrated.csv"),
+        )
+
     # ── Save outputs ───────────────────────────────────────────────────────
     save_confusion_matrix(
         labels, preds, class_names,
@@ -319,7 +459,7 @@ def main() -> None:
 
     # ── GradCAM on misclassified samples ───────────────────────────────────
     if args.gradcam:
-        from src.utils.xai_hooks import batch_gradcam
+        from src.utils.xai_hookups import batch_gradcam
         import numpy as np
         from PIL import Image as PILImage
 

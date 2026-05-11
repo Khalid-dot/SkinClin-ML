@@ -3,33 +3,33 @@ src/utils/loss.py
 ─────────────────
 Loss functions for DermNet 23-class imbalanced classification.
 
-DermNet Class Imbalance Reality (approximate train counts):
+DermNet Class Imbalance Reality (actual train counts from ./dataset/train/):
 ─────────────────────────────────────────────────────────────────
- Eczema                                        ~1677  ← majority
- Melanoma / Nevi                               ~1400
- Acne and Rosacea                              ~1165
- Atopic Dermatitis                             ~1158
- Psoriasis / Lichen Planus                     ~1099
- Tinea / Fungal                                ~1046
- Warts / Molluscum                             ~1001
- Seborrheic Keratoses                           ~900
- Cellulitis / Bacterial                         ~870
- Nail Fungus                                    ~810
- Hair Loss / Alopecia                           ~700
- Bullous Disease                                ~590
- Exanthems / Drug Eruptions                     ~580
- Light Diseases / Pigmentation                  ~560
- Scabies / Lyme / Infestations                  ~520
- Herpes / HPV / STDs                            ~500
- Lupus / Connective Tissue                      ~450
- Actinic Keratosis / Malignant                  ~420
- Urticaria Hives                                ~350
- Poison Ivy / Contact Dermatitis                ~280
- Systemic Disease                               ~250
- Vascular Tumors                                ~160
- Vasculitis                                      ~27  ← severe minority
+ Psoriasis pictures Lichen Planus              1405  ← majority
+ Seborrheic Keratoses                          1371
+ Tinea / Fungal                                1300
+ Eczema Photos                                 1235
+ Actinic Keratosis / Malignant                 1149
+ Warts / Molluscum                             1086
+ Nail Fungus                                   1040
+ Acne and Rosacea Photos                        840
+ Systemic Disease                               606
+ Light Diseases / Pigmentation                  568
+ Atopic Dermatitis Photos                       489
+ Vascular Tumors                                482
+ Melanoma / Nevi                                463
+ Bullous Disease Photos                         448
+ Scabies / Lyme / Infestations                  431
+ Lupus / Connective Tissue                      420
+ Vasculitis Photos                              416
+ Herpes HPV and other STDs Photos               405
+ Exanthems / Drug Eruptions                     404
+ Cellulitis / Bacterial                         288
+ Poison Ivy / Contact Dermatitis                260
+ Hair Loss Photos Alopecia                      239
+ Urticaria Hives                                212  ← smallest class
 ─────────────────────────────────────────────────────────────────
-Imbalance ratio ≈ 62:1  (Eczema vs Vasculitis)
+Imbalance ratio ≈ 6.6:1  (Psoriasis vs Urticaria Hives)
 
 Available losses:
   1. LabelSmoothingCrossEntropy  — baseline, handles MixUp soft labels
@@ -178,7 +178,7 @@ class ClassBalancedFocalLoss(nn.Module):
     With β → 1 this approaches 1/n_i; with β = 0 it gives uniform weights.
     β = 0.9999 is recommended for highly imbalanced datasets.
 
-    BEST CHOICE for DermNet (62:1 imbalance ratio).
+    Good choice for DermNet when using CB-focal; for actual 6.6:1 ratio CombinedLoss is preferred.
 
     Args:
         samples_per_class : list or tensor of per-class sample counts.
@@ -259,18 +259,18 @@ class WeightedCrossEntropy(nn.Module):
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         if targets.dim() == 2:
-            # Soft targets — apply class weights as expectation
-            log_probs = F.log_softmax(logits, dim=-1)
-            soft = targets * (1 - self.smoothing) + self.smoothing / self.num_classes
-            weighted_soft = soft * self.class_weights.unsqueeze(0)
-            # Re-normalise weights so expectation is still 1
-            weighted_soft = weighted_soft / weighted_soft.sum(dim=-1, keepdim=True)
-            return -(weighted_soft * log_probs).sum(dim=-1).mean()
+            # Soft targets (MixUp/CutMix): compute per-sample CE then scale by expected class weight.
+            # Do NOT renormalise after weighting — that cancels the weights entirely.
+            log_probs  = F.log_softmax(logits, dim=-1)
+            smooth     = targets * (1 - self.smoothing) + self.smoothing / self.num_classes
+            per_sample = -(smooth * log_probs).sum(dim=-1)          # (B,)
+            w          = (self.class_weights.unsqueeze(0) * targets).sum(dim=-1)  # (B,)
+            return (w * per_sample).mean()
 
         return F.cross_entropy(
             logits,
             targets,
-            weight        = self.class_weights,
+            weight          = self.class_weights,
             label_smoothing = self.smoothing,
         )
 
@@ -377,34 +377,123 @@ class CombinedLoss(nn.Module):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 7. Supervised Contrastive Loss  (Khosla et al., NeurIPS 2020)
+# ──────────────────────────────────────────────────────────────────────────────
+class SupConLoss(nn.Module):
+    """
+    Supervised Contrastive Loss for second-stage confusion-aware fine-tuning.
+
+    Pulls same-class embeddings together and pushes different-class embeddings
+    apart in the feature space, sharpening decision boundaries between the
+    visually confused DermNet class pairs:
+        cellulitis ↔ eczema,  contact dermatitis ↔ psoriasis,
+        exanthems ↔ drug eruptions,  herpes ↔ warts
+
+    Usage — two-phase training:
+        Phase 1: standard classification (CombinedLoss on logits)
+        Phase 2: add SupConLoss on L2-normalised feature embeddings
+
+    In the trainer, after the forward pass::
+
+        logits   = model(images)
+        features = model.forward_features(images)          # (B, 1536)
+        features = F.normalize(features, dim=-1)           # L2 normalise
+
+        cls_loss  = criterion(logits, targets)             # CombinedLoss
+        supcon    = supcon_loss(features, targets)         # SupConLoss
+        loss      = cls_loss + supcon_weight * supcon      # supcon_weight ≈ 0.1–0.3
+
+    Note: SupConLoss requires hard integer labels. When the collate returns soft
+    labels (MixUp/CutMix batch), SupConLoss returns a zero-gradient tensor and
+    is effectively skipped — this is intentional and correct.
+
+    Args:
+        temperature : Scaling temperature τ. Default 0.07 (standard from paper).
+                      Lower τ → sharper distribution; higher → smoother.
+    """
+
+    def __init__(self, temperature: float = 0.15) -> None:
+        super().__init__()
+        # temperature ≥ 0.1 required: at 0.07 exp(sim/τ) overflows fp16 (max ~65504)
+        # for batch_size=16.  0.15 is safe and still produces sharp contrastive distributions.
+        self.temperature = temperature
+
+    def forward(self, features: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            features : (B, D) — L2-normalised embedding vectors.
+            targets  : (B,) integer labels OR (B, C) soft labels (MixUp — skipped).
+
+        Returns:
+            Scalar SupCon loss.
+        """
+        if targets.dim() == 2:
+            # Soft labels (MixUp/CutMix): contrastive learning with mixed labels is
+            # ill-defined — argmax fallback assigns wrong pairs (50/50 mix → one class).
+            # Return zero gradient instead of incorrect contrastive signal.
+            return features.sum() * 0.0
+
+        device = features.device
+        B = features.size(0)
+
+        # Pairwise cosine similarity (features already L2-normalised)
+        sim = torch.matmul(features, features.T) / self.temperature  # (B, B)
+
+        # Positive mask: same class, exclude diagonal (self-pairs)
+        labels_row = targets.unsqueeze(1).expand(B, B)
+        labels_col = targets.unsqueeze(0).expand(B, B)
+        mask_pos   = (labels_row == labels_col).float()
+        mask_diag  = torch.eye(B, device=device)
+        mask_pos   = mask_pos - mask_diag
+
+        # Numerically stable log-sum-exp over all non-self pairs
+        sim_max  = sim.max(dim=1, keepdim=True).values.detach()
+        exp_sim  = torch.exp(sim - sim_max) * (1 - mask_diag)
+        log_denom = torch.log(exp_sim.sum(dim=1, keepdim=True) + 1e-12) + sim_max
+
+        # Per-anchor loss: mean over positive pairs
+        loss_matrix = -(sim - log_denom) * mask_pos      # (B, B)
+        n_pos       = mask_pos.sum(dim=1)                 # (B,)
+        valid       = n_pos > 0
+
+        if valid.sum() == 0:
+            return features.sum() * 0.0                   # zero grad, avoids NaN
+
+        loss = (loss_matrix.sum(dim=1) / n_pos.clamp(min=1))[valid].mean()
+        return loss
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Factory: build_loss()  —  called by trainer.py from config YAML
 # ──────────────────────────────────────────────────────────────────────────────
 # Approximate DermNet training-split counts per class (canonical order)
 DERMNET_TRAIN_COUNTS = [
-    1165,  # Acne and Rosacea
-     420,  # Actinic Keratosis / Malignant
-    1158,  # Atopic Dermatitis
-     590,  # Bullous Disease
-     870,  # Cellulitis / Bacterial
-    1677,  # Eczema
-     580,  # Exanthems / Drug Eruptions
-     700,  # Hair Loss / Alopecia
-     500,  # Herpes / HPV / STDs
-     560,  # Light Diseases / Pigmentation
-     450,  # Lupus / Connective Tissue
-    1400,  # Melanoma / Nevi
-     810,  # Nail Fungus
-     280,  # Poison Ivy / Contact Dermatitis
-    1099,  # Psoriasis / Lichen Planus
-     520,  # Scabies / Lyme / Infestations
-     900,  # Seborrheic Keratoses
-     250,  # Systemic Disease
-    1046,  # Tinea / Fungal
-     350,  # Urticaria Hives
-     160,  # Vascular Tumors
-      27,  # Vasculitis  ← smallest class
-    1001,  # Warts / Molluscum
+     840,  # Acne and Rosacea Photos
+    1149,  # Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+     489,  # Atopic Dermatitis Photos
+     448,  # Bullous Disease Photos
+     288,  # Cellulitis Impetigo and other Bacterial Infections
+    1235,  # Eczema Photos
+     404,  # Exanthems and Drug Eruptions
+     239,  # Hair Loss Photos Alopecia and other Hair Diseases  ← smallest class
+     405,  # Herpes HPV and other STDs Photos
+     568,  # Light Diseases and Disorders of Pigmentation
+     420,  # Lupus and other Connective Tissue diseases
+     463,  # Melanoma Skin Cancer Nevi and Moles
+    1040,  # Nail Fungus and other Nail Disease
+     260,  # Poison Ivy Photos and other Contact Dermatitis
+    1405,  # Psoriasis pictures Lichen Planus and related diseases  ← largest class
+     431,  # Scabies Lyme Disease and other Infestations and Bites
+    1371,  # Seborrheic Keratoses and other Benign Tumors
+     606,  # Systemic Disease
+    1300,  # Tinea Ringworm Candidiasis and other Fungal Infections
+     212,  # Urticaria Hives
+     482,  # Vascular Tumors
+     416,  # Vasculitis Photos
+    1086,  # Warts Molluscum and other Viral Infections
 ]
+# Actual imbalance ratio: 6.6:1  (Psoriasis 1405 vs Urticaria 212)
+# Source: counted from ./dataset/train/ on disk — update if dataset changes
 
 
 def build_loss(cfg: dict, device: torch.device) -> nn.Module:
@@ -493,9 +582,14 @@ def build_loss(cfg: dict, device: torch.device) -> nn.Module:
             num_classes  = num_classes,
         ).to(device)
 
+    elif name == "supcon":
+        return SupConLoss(
+            temperature = loss_cfg.get("temperature", 0.15),
+        ).to(device)
+
     else:
         raise ValueError(
             f"Unknown loss name '{name}'. Choose from: "
             "label_smoothing_ce, focal, class_balanced_focal, "
-            "weighted_ce, asymmetric, combined"
+            "weighted_ce, asymmetric, combined, supcon"
         )

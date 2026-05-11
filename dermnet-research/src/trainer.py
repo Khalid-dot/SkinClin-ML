@@ -8,39 +8,15 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-from torch.cuda.amp import GradScaler, autocast
+import torch.nn.functional as F
+from torch.amp import GradScaler, autocast   # torch.cuda.amp deprecated in PyTorch ≥ 2.4
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-class LabelSmoothingCrossEntropy(nn.Module):
-    """
-    Cross-entropy loss with label smoothing.
-    Accepts both integer targets (hard) and float tensors (soft / MixUp).
-    """
-
-    def __init__(self, smoothing: float = 0.1, num_classes: int = 23) -> None:
-        super().__init__()
-        self.smoothing   = smoothing
-        self.num_classes = num_classes
-        self.confidence  = 1.0 - smoothing
-
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        log_probs = torch.log_softmax(logits, dim=-1)
-
-        # Soft targets from MixUp / CutMix (float tensor of shape [B, C])
-        if targets.dim() == 2:
-            soft = targets * (1 - self.smoothing) + self.smoothing / self.num_classes
-            loss = -(soft * log_probs).sum(dim=-1).mean()
-        else:
-            # Hard integer targets → standard label smoothing
-            smooth_val = self.smoothing / (self.num_classes - 1)
-            with torch.no_grad():
-                smooth_targets = torch.full_like(log_probs, smooth_val)
-                smooth_targets.scatter_(1, targets.unsqueeze(1), self.confidence)
-            loss = -(smooth_targets * log_probs).sum(dim=-1).mean()
-        return loss
+from src.utils.losses import build_loss, SupConLoss
+from src.data_loader import CONFUSED_CLASS_INDICES
 
 
 def build_cosine_schedule_with_warmup(
@@ -142,13 +118,19 @@ class DermNetTrainer:
         self.grad_clip         = training_cfg.get("gradient_clipping", 1.0)
         self.mixed_precision   = training_cfg.get("mixed_precision", True)
         self.num_classes       = model_cfg["num_classes"]
- 
-        loss_cfg     = training_cfg.get("loss", {})
-        self.criterion = LabelSmoothingCrossEntropy(
-            smoothing   = loss_cfg.get("smoothing", 0.1),
-            num_classes = self.num_classes,
-        )
- 
+
+        self.criterion = build_loss(cfg, self.device)
+
+        # Supervised Contrastive loss — applied only on hard-label batches (pass-through from collate)
+        # and only for samples belonging to CONFUSED_CLASS_INDICES to sharpen those decision boundaries.
+        self.supcon_weight = float(training_cfg.get("supcon_weight", 0.0))
+        if self.supcon_weight > 0:
+            supcon_temp = float(training_cfg.get("supcon_temperature", 0.15))
+            self.supcon_criterion = SupConLoss(temperature=supcon_temp).to(self.device)
+            print(f"[Trainer] SupConLoss enabled  weight={self.supcon_weight}  τ={supcon_temp}")
+        else:
+            self.supcon_criterion = None
+
         opt_cfg   = training_cfg["optimizer"]
         base_lr   = float(opt_cfg["lr"])
         param_groups = model.get_param_groups(base_lr)
@@ -172,7 +154,7 @@ class DermNetTrainer:
             self.optimizer, warmup_steps, total_steps, min_lr_ratio
         )
  
-        self.scaler = GradScaler(enabled=self.mixed_precision)
+        self.scaler = GradScaler("cuda", enabled=self.mixed_precision)
  
         ckpt_cfg   = training_cfg
         self.ckpt_mgr = CheckpointManager(
@@ -201,9 +183,26 @@ class DermNetTrainer:
             images  = images.to(self.device, non_blocking=True)
             targets = targets.to(self.device, non_blocking=True)
 
-            with autocast(enabled=self.mixed_precision):
-                logits = self.model(images)
-                loss   = self.criterion(logits, targets) / self.accum_steps
+            with autocast("cuda", enabled=self.mixed_precision):
+                # Single backbone pass — features reused for both head and SupCon.
+                # Avoids the 2× compute cost of calling forward() + forward_features() separately.
+                features = self.model.forward_features(images)   # (B, 1536)
+                logits   = self.model.head(features)             # (B, 23)
+                cls_loss = self.criterion(logits, targets)
+
+                # SupCon: only on hard-label batches (dim==1) and only for confused classes
+                supcon_contrib = 0.0
+                if self.supcon_criterion is not None and targets.dim() == 1:
+                    confused_mask = torch.tensor(
+                        [int(lbl.item()) in CONFUSED_CLASS_INDICES for lbl in targets],
+                        device=self.device, dtype=torch.bool,
+                    )
+                    if confused_mask.sum() >= 2:
+                        normed   = F.normalize(features[confused_mask].detach(), dim=-1)
+                        sc_loss  = self.supcon_criterion(normed, targets[confused_mask])
+                        supcon_contrib = self.supcon_weight * sc_loss
+
+                loss = (cls_loss + supcon_contrib) / self.accum_steps
 
             self.scaler.scale(loss).backward()
 
@@ -242,9 +241,8 @@ class DermNetTrainer:
             images  = images.to(self.device, non_blocking=True)
             targets = targets.to(self.device, non_blocking=True)
 
-            with autocast(enabled=self.mixed_precision):
+            with autocast("cuda", enabled=self.mixed_precision):
                 logits = self.model(images)
-                # Val targets are always hard integer labels
                 loss   = self.criterion(logits, targets)
 
             accs = accuracy(logits, targets, topk=(1, 5))

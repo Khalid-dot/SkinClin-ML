@@ -12,22 +12,23 @@ model:
   layer_scale_init_value: 1e-6 # LayerScale init (V2 uses GRN, but kept for compat)
 
 data:
-  dataset_root: ./data/dermnet  # expects train/ and test/ subdirs (ImageFolder-style)
+  dataset_root: ./dataset        # expects train/ and test/ subdirs (ImageFolder-style)
   image_size: 384               # match pretrained resolution
   num_workers: 8
   pin_memory: true
+  val_split: 0.15               # fraction of train/ carved out as validation (stratified)
 
-  # 23 DermNet classes (top-level taxonomy)
+  # 23 DermNet classes — names match exact on-disk folder names (ImageFolder sorts these)
   classes:
-    - Acne and Rosacea
+    - Acne and Rosacea Photos
     - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
-    - Atopic Dermatitis
-    - Bullous Disease
+    - Atopic Dermatitis Photos
+    - Bullous Disease Photos
     - Cellulitis Impetigo and other Bacterial Infections
-    - Eczema
+    - Eczema Photos
     - Exanthems and Drug Eruptions
-    - Hair Loss Alopecia and other Hair Diseases
-    - Herpes HPV and other STDs
+    - Hair Loss Photos Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs Photos
     - Light Diseases and Disorders of Pigmentation
     - Lupus and other Connective Tissue diseases
     - Melanoma Skin Cancer Nevi and Moles
@@ -40,7 +41,7 @@ data:
     - Tinea Ringworm Candidiasis and other Fungal Infections
     - Urticaria Hives
     - Vascular Tumors
-    - Vasculitis
+    - Vasculitis Photos
     - Warts Molluscum and other Viral Infections
 
   augmentation:
@@ -57,6 +58,7 @@ data:
       random_erasing: 0.1
       mixup_alpha: 0.2          # MixUp augmentation
       cutmix_alpha: 1.0         # CutMix augmentation
+      mixup_cutmix_prob: 0.5    # probability of applying any mix augmentation (0.5 → 50% clean batches)
     val:
       resize: 432               # ~1.125x then center crop
       center_crop: 384
@@ -82,14 +84,20 @@ training:
     min_lr: 1.0e-7
 
   loss:
-    name: label_smoothing_cross_entropy
-    smoothing: 0.1
+    name: combined             # FocalLoss (60%) + LabelSmoothingCE (40%)
+    focal_weight: 0.6          # weight of focal component
+    gamma: 1.5                 # moderate focusing — actual ratio is 6.6:1, not 62:1
+    smoothing: 0.1             # label smoothing for the LS-CE component (also handles MixUp soft targets)
+    use_alpha_weights: false   # DISABLED: weighted_sampler already corrects imbalance; enabling both double-counts minority classes
+
+  # Supervised Contrastive loss on confused class pairs (Phase 2 / full fine-tune only)
+  supcon_weight: 0.15          # weight of SupCon term: total_loss = cls_loss + supcon_weight * supcon_loss
+  supcon_temperature: 0.15     # τ ≥ 0.1 required for fp16 safety (0.07 overflows at batch_size=16)
 
   # Layer-wise LR decay (LLRD) — deeper layers get smaller LR
   layer_decay: 0.8
 
-  weighted_sampler: true       # Compensate for class imbalance
-  class_weights: auto          # Computed from train split frequencies
+  weighted_sampler: true       # WeightedRandomSampler on train batches (sampling-level balance)
 
   mixed_precision: true        # torch.cuda.amp (fp16)
   gradient_clipping: 1.0
@@ -103,6 +111,7 @@ training:
 evaluation:
   batch_size: 32
   tta: true                    # Test-Time Augmentation (5-crop)
+  calibrate_thresholds: true   # per-class threshold sweep on val split → best F1 per class
   confusion_matrix: true
   output_dir: ./results/convnextv2_large
 

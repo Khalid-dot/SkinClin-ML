@@ -156,6 +156,14 @@ class ConvNeXtV2Classifier(nn.Module):
                     assigned.add(name)
                     break
 
+        # backbone.norm.* (final LayerNorm before global avg-pool) doesn't match any
+        # stage key above — without this catch-all it is silently never updated.
+        # Treat it as stage-3 depth (it immediately follows stage 3).
+        for name, param in self.named_parameters():
+            if param.requires_grad and name not in assigned:
+                groups["stages.3"].append(param)
+                assigned.add(name)
+
         return [
             {"params": groups[k], "lr": lr, "name": k}
             for k, lr in stage_lr_map.items()
