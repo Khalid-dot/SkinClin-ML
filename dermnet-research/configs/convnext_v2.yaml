@@ -70,8 +70,8 @@ data:
 
 training:
   epochs: 50
-  batch_size: 16               # Large model at 384px — adjust per VRAM
-  accumulation_steps: 4        # Effective batch = 64
+  batch_size: 8                # 384px + grad_checkpointing — fits in 16GB VRAM
+  accumulation_steps: 16       # Effective batch = 64
 
   optimizer:
     name: adamw
@@ -103,6 +103,7 @@ training:
 
   mixed_precision: true        # torch.cuda.amp (fp16)
   gradient_clipping: 1.0
+  grad_checkpointing: true     # recompute activations on backward — saves ~30% VRAM
 
   # Checkpointing
   save_dir: ./checkpoints/convnextv2_large

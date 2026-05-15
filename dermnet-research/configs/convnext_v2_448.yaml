@@ -1,0 +1,145 @@
+# ============================================================
+# ConvNeXt V2-Large  —  448px Full Retrain
+# Pretrained: FCMAE → ImageNet-22k → ImageNet-1k (384px)
+# timm model_name: convnextv2_large.fcmae_ft_in22k_in1k_384
+#
+# Key changes vs convnext_v2.yaml:
+#   • dataset_root → dataset_clean/train (16,158 images, +22% data)
+#   • val_split 0.15 → 0.05  (5% ~808 images, checkpoint selection only;
+#     true evaluation is on dataset/test with 4,002 clean images)
+#   • image_size 384 → 448   (higher resolution, consistent +2-3% gain
+#     on fine-grained tasks; ConvNeXt is fully conv — any size works)
+#   • augmentation sizes updated for 448px
+#   • batch_size: 8  (reduce to 6 and set accumulation_steps: 22 if OOM)
+#   • accumulation_steps: 16 → effective batch = 128
+#   • Separate save_dir / log_dir (never overwrites previous runs)
+#
+# Training commands:
+#   Phase 1 (frozen backbone, head only):
+#     python train.py --config configs/convnext_v2_448.yaml
+#
+#   Phase 2 (full fine-tune, all layers, LLRD):
+#     python train.py --config configs/convnext_v2_448.yaml \
+#                     --phase2 \
+#                     --resume checkpoints/convnextv2_large_448_phase1/best.pt
+#
+#   Evaluate (on clean 4,002-image DermNet test set):
+#     python evaluate.py --config configs/convnext_v2_448_eval.yaml \
+#                        --checkpoint checkpoints/convnextv2_large_448/best.pt
+# ============================================================
+
+model:
+  name: convnextv2_large.fcmae_ft_in22k_in1k_384
+  pretrained: true
+  num_classes: 23
+  drop_path_rate: 0.2
+  layer_scale_init_value: 1e-6
+
+data:
+  dataset_root: /home/nouman-ejaz/Documents/skin_analysis/Skin_analysis/dermnet-research/dataset_clean
+  image_size: 448
+  num_workers: 8
+  pin_memory: true
+  val_split: 0.05               # 5% (~808 imgs) — checkpoint selection only
+
+  classes:
+    - Acne and Rosacea Photos
+    - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+    - Atopic Dermatitis Photos
+    - Bullous Disease Photos
+    - Cellulitis Impetigo and other Bacterial Infections
+    - Eczema Photos
+    - Exanthems and Drug Eruptions
+    - Hair Loss Photos Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs Photos
+    - Light Diseases and Disorders of Pigmentation
+    - Lupus and other Connective Tissue diseases
+    - Melanoma Skin Cancer Nevi and Moles
+    - Nail Fungus and other Nail Disease
+    - Poison Ivy Photos and other Contact Dermatitis
+    - Psoriasis pictures Lichen Planus and related diseases
+    - Scabies Lyme Disease and other Infestations and Bites
+    - Seborrheic Keratoses and other Benign Tumors
+    - Systemic Disease
+    - Tinea Ringworm Candidiasis and other Fungal Infections
+    - Urticaria Hives
+    - Vascular Tumors
+    - Vasculitis Photos
+    - Warts Molluscum and other Viral Infections
+
+  augmentation:
+    train:
+      random_resized_crop: 448
+      random_resized_crop_scale: [0.6, 1.0]
+      horizontal_flip: true
+      vertical_flip: true
+      color_jitter:
+        brightness: 0.3
+        contrast: 0.3
+        saturation: 0.3
+        hue: 0.05
+      random_rotation: 30
+      random_grayscale: 0.05
+      random_erasing: 0.2
+      mixup_alpha: 0.4
+      cutmix_alpha: 1.0
+      mixup_cutmix_prob: 0.5
+    val:
+      resize: 504               # 448 * 1.125 = 504
+      center_crop: 448
+    normalize:
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 50
+  batch_size: 4                # reduce to 6 + accumulation_steps: 22 if OOM
+  accumulation_steps: 22        # effective batch = 128
+
+  optimizer:
+    name: adamw
+    lr: 5.0e-5
+    weight_decay: 0.05
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+
+  scheduler:
+    name: cosine_with_warmup
+    warmup_epochs: 5
+    min_lr: 1.0e-7
+
+  loss:
+    name: combined
+    focal_weight: 0.6
+    gamma: 1.5
+    smoothing: 0.1
+    use_alpha_weights: false
+
+  supcon_weight: 0.15
+  supcon_temperature: 0.15
+
+  layer_decay: 0.8
+
+  weighted_sampler: true
+  mixed_precision: true
+  gradient_clipping: 1.0
+  grad_checkpointing: true
+
+  save_dir: ./checkpoints/convnextv2_large_448
+  save_top_k: 3
+  save_every_n_epochs: 5
+  monitor_metric: val/acc_top1
+  early_stopping_patience: 15   # slightly more patience — 5% val is noisier
+
+evaluation:
+  batch_size: 16                # smaller than training — TTA multiplies memory
+  tta: true
+  calibrate_thresholds: false   # disable during training runs; run separately on eval config
+  confusion_matrix: true
+  output_dir: ./results/convnextv2_large_448
+
+logging:
+  use_wandb: false
+  use_tensorboard: true
+  log_dir: ./runs/convnextv2_large_448
+  log_interval: 10

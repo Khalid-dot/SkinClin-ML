@@ -4,16 +4,19 @@ train.py
 Main entry point for training ConvNeXt V2-Large on DermNet 23-class.
 
 Usage:
-    # Standard fine-tune (all layers, LLRD enabled)
-    python train.py --config configs/convnext_v2.yaml
+    # Phase 1 — freeze backbone, train head only (run this first)
+    python train.py --config configs/convnext_v2.yaml --phase1
 
-    # Two-phase: freeze backbone first, then full fine-tune
-    python train.py --config configs/convnext_v2.yaml --two_phase
+    # Phase 2 — full fine-tune, resume from phase 1 best checkpoint
+    python train.py --config configs/convnext_v2.yaml --phase2 --resume checkpoints/convnextv2_large_phase1/best.pt
+
+    # Single-stage fine-tune (all layers from the start, no warm-up)
+    python train.py --config configs/convnext_v2.yaml
 
     # Override batch size & epochs from CLI
     python train.py --config configs/convnext_v2.yaml --batch_size 8 --epochs 30
 
-    # Resume from checkpoint
+    # Resume a single-stage run from checkpoint
     python train.py --config configs/convnext_v2.yaml --resume checkpoints/epoch010_score72.34.pt
 
 Prerequisites:
@@ -24,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import random
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -62,14 +64,19 @@ def main() -> None:
     parser.add_argument("--config",     default="configs/convnext_v2.yaml",
                         help="Path to YAML config file")
     parser.add_argument("--resume",     default=None,
-                        help="Path to checkpoint to resume training from")
-    parser.add_argument("--two_phase",  action="store_true",
-                        help="Phase 1: train head only; Phase 2: full fine-tune")
+                        help="Path to checkpoint to load weights from before training")
+    parser.add_argument("--phase1",     action="store_true",
+                        help="Freeze backbone, train head only (2 epochs, LR=1e-3). Run first.")
+    parser.add_argument("--phase2",     action="store_true",
+                        help="Full fine-tune all layers with LLRD. Pass --resume pointing to phase1 best.pt.")
     parser.add_argument("--seed",       type=int, default=42)
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--epochs",     type=int, default=None)
     parser.add_argument("--lr",         type=float, default=None)
     args = parser.parse_args()
+
+    if args.phase1 and args.phase2:
+        raise SystemExit("Error: --phase1 and --phase2 are mutually exclusive.")
 
     # ── Reproducibility ───────────────────────────────────────────────────
     set_seed(args.seed)
@@ -94,36 +101,42 @@ def main() -> None:
     # ── Model ─────────────────────────────────────────────────────────────
     model = build_model(cfg)
 
-    # ── Optional resume ───────────────────────────────────────────────────
-    start_epoch = 1
+    # ── Load weights (phase2 resume or generic resume) ────────────────────
     if args.resume:
         ckpt = torch.load(args.resume, map_location="cpu")
         model.load_state_dict(ckpt["model_state"])
-        print(f"[Resume] Loaded checkpoint from {args.resume}  "
+        print(f"[Resume] Loaded weights from {args.resume}  "
               f"(epoch {ckpt.get('epoch', '?')})")
 
-    # ── Two-phase training ────────────────────────────────────────────────
-    if args.two_phase:
+    # ── Phase 1: head-only warm-up ────────────────────────────────────────
+    if args.phase1:
         print("\n── Phase 1: Backbone frozen — training head only ──────────")
         model.freeze_backbone()
 
-        # Short warm-up: ~5 epochs, higher LR for head
-        warmup_cfg = {**cfg}
-        warmup_cfg["training"] = {
+        phase1_cfg = {**cfg}
+        phase1_cfg["training"] = {
             **cfg["training"],
-            "epochs": 5,
-            "optimizer": {**cfg["training"]["optimizer"], "lr": 1e-3},
-            "scheduler": {"name": "cosine_with_warmup", "warmup_epochs": 1, "min_lr": 1e-5},
-            "save_dir":  cfg["training"]["save_dir"] + "_phase1",
+            "epochs":      cfg["training"].get("phase1_epochs", 2),
+            "optimizer":   {**cfg["training"]["optimizer"], "lr": 1e-3},
+            "scheduler":   {"name": "cosine_with_warmup", "warmup_epochs": 1, "min_lr": 1e-5},
+            "save_dir":    cfg["training"]["save_dir"] + "_phase1",
+            "supcon_weight": 0.0,   # backbone frozen → features have no grad → SupCon is a no-op
         }
-        trainer1 = DermNetTrainer(model, train_loader, val_loader, warmup_cfg)
-        trainer1.train()
+        trainer  = DermNetTrainer(model, train_loader, val_loader, phase1_cfg)
+        best_ckpt = trainer.train()
 
+        print(f"\n✓ Phase 1 complete.")
+        print(f"  Best checkpoint : {best_ckpt}")
+        print(f"\nStart Phase 2 with:")
+        print(f"  python train.py --config {args.config} --phase2 --resume {best_ckpt}")
+        return
+
+    # ── Phase 2 or single-stage training ─────────────────────────────────
+    if args.phase2:
         print("\n── Phase 2: Full fine-tune (all layers, LLRD) ─────────────")
         model.unfreeze_backbone()
 
-    # ── Main training ─────────────────────────────────────────────────────
-    trainer = DermNetTrainer(model, train_loader, val_loader, cfg)
+    trainer   = DermNetTrainer(model, train_loader, val_loader, cfg)
     best_ckpt = trainer.train()
 
     print(f"\n✓ Training complete.")

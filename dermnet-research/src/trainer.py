@@ -17,7 +17,6 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from src.utils.losses import build_loss, SupConLoss, CombinedLoss
-from src.data_loader import CONFUSED_CLASS_INDICES
 
 
 def build_cosine_schedule_with_warmup(
@@ -142,8 +141,7 @@ class DermNetTrainer:
 
         self.criterion = build_loss(cfg, self.device)
 
-        # Supervised Contrastive loss — applied only on hard-label batches (pass-through from collate)
-        # and only for samples belonging to CONFUSED_CLASS_INDICES to sharpen those decision boundaries.
+        # Supervised Contrastive loss — applied only on hard-label batches (pass-through from collate).
         self.supcon_weight = float(training_cfg.get("supcon_weight", 0.0))
         if self.supcon_weight > 0:
             supcon_temp = float(training_cfg.get("supcon_temperature", 0.15))
@@ -234,18 +232,13 @@ class DermNetTrainer:
                     focal_val = cls_loss
                     lsce_val  = cls_loss
 
-                # SupCon: only on hard-label batches and only for confused classes
+                # SupCon: only on hard-label batches (MixUp/CutMix → targets.dim()==2 → skip)
                 raw_supcon     = torch.tensor(0.0, device=self.device)
                 supcon_contrib = torch.tensor(0.0, device=self.device)
                 if self.supcon_criterion is not None and targets.dim() == 1:
-                    confused_mask = torch.tensor(
-                        [int(lbl.item()) in CONFUSED_CLASS_INDICES for lbl in targets],
-                        device=self.device, dtype=torch.bool,
-                    )
-                    if confused_mask.sum() >= 2:
-                        normed         = F.normalize(features[confused_mask].detach(), dim=-1)
-                        raw_supcon     = self.supcon_criterion(normed, targets[confused_mask])
-                        supcon_contrib = self.supcon_weight * raw_supcon
+                    normed         = F.normalize(features, dim=-1)
+                    raw_supcon     = self.supcon_criterion(normed, targets)
+                    supcon_contrib = self.supcon_weight * raw_supcon
 
                 loss = (cls_loss + supcon_contrib) / self.accum_steps
 

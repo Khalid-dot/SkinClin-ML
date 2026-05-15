@@ -1,0 +1,130 @@
+# ============================================================
+# ConvNeXt V2-Large  —  Phase 3 (cosine warm restart)
+# Resume from: checkpoints/convnextv2_large/best.pt (~77.1%)
+#
+# Key changes vs convnext_v2.yaml:
+#   • Fresh cosine LR at 2e-5 (lower than original 5e-5 to
+#     avoid disrupting well-adapted weights)
+#   • Shorter warmup: 3 epochs (not 5 — model is already warm)
+#   • MixUp alpha 0.4 → 0.2  (lighter mixing in late stage)
+#   • MixUp/CutMix prob 0.5 → 0.3  (more clean batches →
+#     tighter label fitting + more SupCon firing)
+#   • 25 epochs — enough for one full cosine cycle
+#   • Separate save_dir / log_dir (never overwrites phase2 best)
+# ============================================================
+
+model:
+  name: convnextv2_large.fcmae_ft_in22k_in1k_384
+  pretrained: true
+  num_classes: 23
+  drop_path_rate: 0.2
+  layer_scale_init_value: 1e-6
+
+data:
+  dataset_root: /home/nouman-ejaz/Documents/skin_analysis/Skin_analysis/dermnet-research/dataset_final
+  image_size: 384
+  num_workers: 8
+  pin_memory: true
+  val_split: 0.15
+
+  classes:
+    - Acne and Rosacea Photos
+    - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+    - Atopic Dermatitis Photos
+    - Bullous Disease Photos
+    - Cellulitis Impetigo and other Bacterial Infections
+    - Eczema Photos
+    - Exanthems and Drug Eruptions
+    - Hair Loss Photos Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs Photos
+    - Light Diseases and Disorders of Pigmentation
+    - Lupus and other Connective Tissue diseases
+    - Melanoma Skin Cancer Nevi and Moles
+    - Nail Fungus and other Nail Disease
+    - Poison Ivy Photos and other Contact Dermatitis
+    - Psoriasis pictures Lichen Planus and related diseases
+    - Scabies Lyme Disease and other Infestations and Bites
+    - Seborrheic Keratoses and other Benign Tumors
+    - Systemic Disease
+    - Tinea Ringworm Candidiasis and other Fungal Infections
+    - Urticaria Hives
+    - Vascular Tumors
+    - Vasculitis Photos
+    - Warts Molluscum and other Viral Infections
+
+  augmentation:
+    train:
+      random_resized_crop: 384
+      random_resized_crop_scale: [0.6, 1.0]
+      horizontal_flip: true
+      vertical_flip: true
+      color_jitter:
+        brightness: 0.3
+        contrast: 0.3
+        saturation: 0.3
+        hue: 0.05
+      random_rotation: 30
+      random_grayscale: 0.05
+      random_erasing: 0.2
+      mixup_alpha: 0.2              # reduced from 0.4 — lighter mixing in late stage
+      cutmix_alpha: 1.0
+      mixup_cutmix_prob: 0.3        # reduced from 0.5 — more clean batches for tight fitting
+    val:
+      resize: 432
+      center_crop: 384
+    normalize:
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 25
+  batch_size: 8
+  accumulation_steps: 16           # effective batch = 128
+
+  optimizer:
+    name: adamw
+    lr: 2.0e-5                     # lower restart LR — weights already well-adapted
+    weight_decay: 0.05
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+
+  scheduler:
+    name: cosine_with_warmup
+    warmup_epochs: 3               # shorter warmup — model already warm
+    min_lr: 1.0e-7
+
+  loss:
+    name: combined
+    focal_weight: 0.6
+    gamma: 1.5
+    smoothing: 0.1
+    use_alpha_weights: false
+
+  supcon_weight: 0.15
+  supcon_temperature: 0.15
+
+  layer_decay: 0.8
+
+  weighted_sampler: true
+  mixed_precision: true
+  gradient_clipping: 1.0
+  grad_checkpointing: true
+
+  save_dir: ./checkpoints/convnextv2_large_phase3
+  save_top_k: 3
+  save_every_n_epochs: 5
+  monitor_metric: val/acc_top1
+  early_stopping_patience: 10
+
+evaluation:
+  batch_size: 32
+  tta: true
+  calibrate_thresholds: true
+  confusion_matrix: true
+  output_dir: ./results/convnextv2_large_phase3
+
+logging:
+  use_wandb: false
+  use_tensorboard: true
+  log_dir: ./runs/convnextv2_large_phase3
+  log_interval: 10

@@ -1,0 +1,79 @@
+# ============================================================
+# ConvNeXt V2-Large  —  448px Evaluation Config
+# Evaluates on the full clean DermNet test set (4,002 images)
+# No data leakage — dataset/test was never used in training
+#
+# Usage:
+#   python evaluate.py \
+#       --config configs/convnext_v2_448_eval.yaml \
+#       --checkpoint checkpoints/convnextv2_large_448/best.pt
+#
+#   With TTA:
+#   python evaluate.py \
+#       --config configs/convnext_v2_448_eval.yaml \
+#       --checkpoint checkpoints/convnextv2_large_448/best.pt \
+#       --tta
+#
+#   With threshold calibration (uses 5% val split from dataset_clean/train):
+#   python evaluate.py \
+#       --config configs/convnext_v2_448_eval.yaml \
+#       --checkpoint checkpoints/convnextv2_large_448/best.pt \
+#       --calibrate
+# ============================================================
+
+model:
+  name: convnextv2_large.fcmae_ft_in22k_in1k_384
+  pretrained: false             # weights loaded from checkpoint, not pretrained hub
+  num_classes: 23
+  drop_path_rate: 0.2
+  layer_scale_init_value: 1e-6
+
+data:
+  dataset_root: /home/nouman-ejaz/Documents/skin_analysis/Skin_analysis/dermnet-research/dataset
+  image_size: 448
+  num_workers: 8
+  pin_memory: true
+  val_split: 0.05               # used only when --calibrate is passed
+
+  classes:
+    - Acne and Rosacea Photos
+    - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+    - Atopic Dermatitis Photos
+    - Bullous Disease Photos
+    - Cellulitis Impetigo and other Bacterial Infections
+    - Eczema Photos
+    - Exanthems and Drug Eruptions
+    - Hair Loss Photos Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs Photos
+    - Light Diseases and Disorders of Pigmentation
+    - Lupus and other Connective Tissue diseases
+    - Melanoma Skin Cancer Nevi and Moles
+    - Nail Fungus and other Nail Disease
+    - Poison Ivy Photos and other Contact Dermatitis
+    - Psoriasis pictures Lichen Planus and related diseases
+    - Scabies Lyme Disease and other Infestations and Bites
+    - Seborrheic Keratoses and other Benign Tumors
+    - Systemic Disease
+    - Tinea Ringworm Candidiasis and other Fungal Infections
+    - Urticaria Hives
+    - Vascular Tumors
+    - Vasculitis Photos
+    - Warts Molluscum and other Viral Infections
+
+  augmentation:
+    val:
+      resize: 504               # 448 * 1.125
+      center_crop: 448
+    normalize:
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+training:
+  mixed_precision: true         # used by run_inference for autocast
+
+evaluation:
+  batch_size: 16
+  tta: true
+  calibrate_thresholds: false
+  confusion_matrix: true
+  output_dir: ./results/convnextv2_large_448

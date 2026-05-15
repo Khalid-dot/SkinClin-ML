@@ -38,6 +38,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from tqdm import tqdm
 import torch.nn.functional as F
 import yaml
 from sklearn.metrics import (
@@ -91,7 +92,7 @@ def run_inference(
     """
     all_preds, all_labels, all_probs = [], [], []
 
-    for images, labels in loader:
+    for images, labels in tqdm(loader, desc="Inference", unit="batch"):
         images = images.to(device, non_blocking=True)
 
         with autocast("cuda", enabled=mixed_precision):
@@ -134,7 +135,8 @@ def run_tta_inference(
 
     all_preds, all_labels, all_probs = [], [], []
 
-    for idx in range(0, len(dataset), batch_size):
+    n_batches = (len(dataset) + batch_size - 1) // batch_size
+    for idx in tqdm(range(0, len(dataset), batch_size), total=n_batches, desc="TTA inference", unit="batch"):
         batch_imgs = []
         batch_lbls = []
 
@@ -279,7 +281,7 @@ def calibrate_thresholds(
     print(f"  {'cls':>3}  {'class name':<40}  {'thresh':>6}  {'F1':>6}")
     print(f"  {'-'*60}")
 
-    for c in range(num_classes):
+    for c in tqdm(range(num_classes), desc="Calibrating thresholds", unit="class"):
         y_true = (labels == c).astype(int)
         f1s = [
             f1_score(y_true, (probs[:, c] >= t).astype(int), zero_division=0)
@@ -332,6 +334,7 @@ def main() -> None:
     parser.add_argument("--config",     required=True,  help="YAML config path")
     parser.add_argument("--checkpoint", required=True,  help="Model checkpoint (.pt)")
     parser.add_argument("--tta",        action="store_true", help="Use 5-crop TTA")
+    parser.add_argument("--merge_val_test", action="store_true", help="Evaluate on merged val and test data")
     parser.add_argument("--calibrate",  action="store_true",
                         help="Per-class threshold calibration on the val split "
                              "(same stratified split used during training, seed=42)")
@@ -357,7 +360,28 @@ def main() -> None:
     test_root = Path(data_cfg["dataset_root"]) / "test"
     if not test_root.exists():
         test_root = Path(data_cfg["dataset_root"]) / "val"
-    dataset = ImageFolder(str(test_root), transform=build_val_transforms(image_size))
+    test_dataset = ImageFolder(str(test_root), transform=build_val_transforms(image_size))
+
+    if args.merge_val_test:
+        print("[Eval] Merging test set with validation split (15% of train) ...")
+        train_root = Path(data_cfg["dataset_root"]) / "train"
+        val_split = data_cfg.get("val_split", 0.15)
+        val_full_ds = ImageFolder(str(train_root), transform=build_val_transforms(image_size))
+        _, val_idx = train_test_split(
+            range(len(val_full_ds.targets)),
+            test_size=val_split,
+            stratify=val_full_ds.targets,
+            random_state=42,
+        )
+        val_subset = Subset(val_full_ds, val_idx)
+        dataset = torch.utils.data.ConcatDataset([test_dataset, val_subset])
+        
+        # Monkey-patch .samples for TTA inference compatibility
+        val_samples = [val_full_ds.samples[i] for i in val_idx]
+        dataset.samples = test_dataset.samples + val_samples
+    else:
+        dataset = test_dataset
+
     loader  = torch.utils.data.DataLoader(
         dataset,
         batch_size  = eval_cfg.get("batch_size", 32),
@@ -386,7 +410,7 @@ def main() -> None:
     top1 = (preds == labels).mean() * 100
     top5_correct = sum(
         int(labels[i]) in np.argsort(probs[i])[-5:]
-        for i in range(len(labels))
+        for i in tqdm(range(len(labels)), desc="Top-5 accuracy", unit="sample")
     )
     top5 = top5_correct / len(labels) * 100
 
@@ -460,14 +484,13 @@ def main() -> None:
     # ── GradCAM on misclassified samples ───────────────────────────────────
     if args.gradcam:
         from src.utils.xai_hookups import batch_gradcam
-        import numpy as np
         from PIL import Image as PILImage
 
         wrong_idx = np.where(preds != labels)[0][:args.gradcam_n]
         print(f"\n[GradCAM] Generating overlays for {len(wrong_idx)} misclassified samples …")
 
         raw_imgs, raw_tensors, raw_cls = [], [], []
-        for i in wrong_idx:
+        for i in tqdm(wrong_idx, desc="Loading GradCAM samples", unit="img"):
             img_path, label = dataset.samples[i]
             img = np.array(PILImage.open(img_path).convert("RGB").resize((image_size, image_size)))
             tensor = dataset.transform(PILImage.open(img_path).convert("RGB"))
