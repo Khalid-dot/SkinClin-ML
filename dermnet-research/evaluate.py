@@ -53,7 +53,13 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
 
 from src.data_loader     import build_val_transforms, DERMNET_CLASSES, NUM_CLASSES
-from src.models.convnext import build_model
+def _import_build_model(cfg: dict):
+    _arch = cfg.get("model", {}).get("architecture", "convnext")
+    if _arch == "vmamba":
+        from src.models.vmamba import build_model as _bm
+    else:
+        from src.models.convnext import build_model as _bm
+    return _bm
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -65,6 +71,7 @@ def load_config(path: str) -> dict:
 
 
 def load_model(cfg: dict, ckpt_path: str, device: torch.device) -> torch.nn.Module:
+    build_model = _import_build_model(cfg)
     model = build_model(cfg)
     ckpt  = torch.load(ckpt_path, map_location="cpu")
     state = ckpt.get("model_state", ckpt)  # handle both formats

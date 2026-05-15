@@ -1,0 +1,135 @@
+# ============================================================
+# VMamba-B  —  DermNet 23-class fine-tune at 384px
+#
+# Backbone  : VMamba-B (vssm_base_s2l15) — 89M params
+# Pretrain  : ImageNet-1K 224px  (top-1 83.9%)
+# Fine-tune : 384px (sequence: 96×96 → 12×12 after 3 downsamples)
+#
+# Key design choices vs ConvNeXt phase3:
+#   • Higher base LR (5e-5 vs 2e-5): fresh fine-tune, not a warm-restart
+#   • More epochs (30): starting from scratch on DermNet
+#   • MixUp/CutMix prob 0.5 (original): fresh model benefits from heavier aug
+#   • layer_decay 0.75 (vs 0.8): VMamba has more long-range context — slightly
+#     more aggressive decay keeps lower layers close to IN-1K representations
+#   • drop_path_rate 0.3 (vs 0.6 at training): lighter regularisation for
+#     a smaller target dataset
+#   • use_checkpoint: true  — SSM 12×12×4-dir scans at 384px cost VRAM
+# ============================================================
+
+model:
+  architecture: vmamba
+  name: vssm_base_s2l15
+  pretrained: true
+  num_classes: 23
+  drop_path_rate: 0.3
+  dropout: 0.3
+  use_checkpoint: true
+
+data:
+  dataset_root: /home/nouman-ejaz/Documents/skin_analysis/Skin_analysis/dermnet-research/dataset_clean
+  image_size: 384
+  num_workers: 8
+  pin_memory: true
+  val_split: 0.15
+
+  classes:
+    - Acne and Rosacea Photos
+    - Actinic Keratosis Basal Cell Carcinoma and other Malignant Lesions
+    - Atopic Dermatitis Photos
+    - Bullous Disease Photos
+    - Cellulitis Impetigo and other Bacterial Infections
+    - Eczema Photos
+    - Exanthems and Drug Eruptions
+    - Hair Loss Photos Alopecia and other Hair Diseases
+    - Herpes HPV and other STDs Photos
+    - Light Diseases and Disorders of Pigmentation
+    - Lupus and other Connective Tissue diseases
+    - Melanoma Skin Cancer Nevi and Moles
+    - Nail Fungus and other Nail Disease
+    - Poison Ivy Photos and other Contact Dermatitis
+    - Psoriasis pictures Lichen Planus and related diseases
+    - Scabies Lyme Disease and other Infestations and Bites
+    - Seborrheic Keratoses and other Benign Tumors
+    - Systemic Disease
+    - Tinea Ringworm Candidiasis and other Fungal Infections
+    - Urticaria Hives
+    - Vascular Tumors
+    - Vasculitis Photos
+    - Warts Molluscum and other Viral Infections
+
+  augmentation:
+    train:
+      random_resized_crop: 384
+      random_resized_crop_scale: [0.6, 1.0]
+      horizontal_flip: true
+      vertical_flip: true
+      color_jitter:
+        brightness: 0.3
+        contrast: 0.3
+        saturation: 0.3
+        hue: 0.05
+      random_rotation: 30
+      random_grayscale: 0.05
+      random_erasing: 0.2
+      mixup_alpha: 0.4             # back to original — fresh model benefits from harder mixing
+      cutmix_alpha: 1.0
+      mixup_cutmix_prob: 0.5       # original probability — provides SupCon more hard-label batches too
+    val:
+      resize: 432
+      center_crop: 384
+    normalize:
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
+
+training:
+  epochs: 30
+  batch_size: 8
+  accumulation_steps: 16           # effective batch = 128
+
+  optimizer:
+    name: adamw
+    lr: 5.0e-5                     # fresh fine-tune from IN-1K; higher than phase3 restart
+    weight_decay: 0.05
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+
+  scheduler:
+    name: cosine_with_warmup
+    warmup_epochs: 5               # standard warmup for fresh fine-tune
+    min_lr: 1.0e-7
+
+  loss:
+    name: combined
+    focal_weight: 0.6
+    gamma: 1.5
+    smoothing: 0.1
+    use_alpha_weights: false
+
+  supcon_weight: 0.15
+  supcon_temperature: 0.15
+
+  layer_decay: 0.75                # slightly more aggressive than ConvNeXt (0.8)
+
+  weighted_sampler: true
+  mixed_precision: true
+  gradient_clipping: 1.0
+  grad_checkpointing: true
+
+  save_dir: ./checkpoints/vmamba_b
+  save_top_k: 3
+  save_every_n_epochs: 5
+  monitor_metric: val/acc_top1
+  early_stopping_patience: 10
+
+evaluation:
+  batch_size: 32
+  tta: true
+  calibrate_thresholds: true
+  confusion_matrix: true
+  output_dir: ./results/vmamba_b
+
+logging:
+  use_wandb: false
+  use_tensorboard: true
+  log_dir: ./runs/vmamba_b
+  log_interval: 10

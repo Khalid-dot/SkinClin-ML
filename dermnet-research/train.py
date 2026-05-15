@@ -91,9 +91,13 @@ def main() -> None:
     print(f"  Num classes : {cfg['model']['num_classes']}")
 
     # ── Imports (delayed to speed up --help) ──────────────────────────────
-    from src.models.convnext import build_model
-    from src.data_loader     import build_dataloaders
-    from src.trainer         import DermNetTrainer
+    _arch = cfg["model"].get("architecture", "convnext")
+    if _arch == "vmamba":
+        from src.models.vmamba import build_model
+    else:
+        from src.models.convnext import build_model
+    from src.data_loader import build_dataloaders
+    from src.trainer     import DermNetTrainer
 
     # ── Data ──────────────────────────────────────────────────────────────
     train_loader, val_loader, _ = build_dataloaders(cfg)
