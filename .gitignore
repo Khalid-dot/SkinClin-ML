@@ -1,3 +1,14 @@
 dataset/
 weights/
 checkpoints/
+dataset_clean/
+dataset_final/
+__pycache__/
+.env
+*.pt
+runs/
+results/
+doc.md
+data.ipynb
+*.png
+*.csv
